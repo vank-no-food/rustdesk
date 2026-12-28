@@ -506,7 +506,7 @@ jobs:
     if: >-
       always() &&
       github.ref == 'refs/heads/dev' &&
-      github.repository == 'Cat-By-Cat/rustdesk' &&
+      github.repository == 'vank-no-food/rustdesk' &&
       (needs.build-for-windows-flutter.result == 'success' || needs.build-for-macOS.result == 'success')
     needs: [plan, build-for-windows-flutter, build-for-macOS]
     runs-on: ubuntu-latest
