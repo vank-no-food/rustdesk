@@ -1621,12 +1621,12 @@ class FfiModel with ChangeNotifier {
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
-      unawaited(_maybeTriggerAutoVirtualDisplay(sessionId, peerId));
+      unawaited(_maybeTriggerAutoVirtualDisplay(sessionId, peerId, connType));
     }
   }
 
   Future<void> _maybeTriggerAutoVirtualDisplay(
-      SessionID sessionId, String peerId) async {
+      SessionID sessionId, String peerId, ConnType connType) async {
     if (connType != ConnType.defaultConn) return;
     if (!isDesktop && !isWebDesktop) return;
     final opt = await bind.sessionGetOption(
