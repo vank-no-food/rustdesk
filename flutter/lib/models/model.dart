@@ -1626,7 +1626,7 @@ class FfiModel with ChangeNotifier {
   }
 
   Future<void> _maybeTriggerAutoVirtualDisplay(
-      SessionID sessionId, String peerId, ConnType connType) async {
+      SessionID sessionId, String peerId, ConnType? connType) async {
     if (connType != ConnType.defaultConn) return;
     if (!isDesktop && !isWebDesktop) return;
     final opt = await bind.sessionGetOption(
