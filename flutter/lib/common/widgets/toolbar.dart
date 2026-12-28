@@ -1496,20 +1496,11 @@ void registerToolbarShortcuts(BuildContext context, String id, FFI ffi) {
 }
 
 bool showVirtualDisplayMenu(FFI ffi) {
-  if (ffi.ffiModel.pi.platform != kPeerPlatformWindows) {
-    return false;
-  }
-  if (!ffi.ffiModel.pi.isInstalled) {
-    return false;
-  }
   // Plugging or unplugging a monitor changes the host's desktop layout.
   if (!ffi.ffiModel.keyboard || ffi.ffiModel.viewOnly) {
     return false;
   }
-  if (ffi.ffiModel.pi.isRustDeskIdd || ffi.ffiModel.pi.isAmyuniIdd) {
-    return true;
-  }
-  return false;
+  return ffi.ffiModel.pi.isVirtualDisplaySupported;
 }
 
 List<Widget> getVirtualDisplayMenuChildren(
@@ -1519,13 +1510,13 @@ List<Widget> getVirtualDisplayMenuChildren(
   }
   final pi = ffi.ffiModel.pi;
   final privacyModeState = PrivacyModeState.find(id);
-  if (pi.isRustDeskIdd) {
+  if (pi.isSlotBasedVirtualDisplay) {
     final virtualDisplays = ffi.ffiModel.pi.RustDeskVirtualDisplays;
     final children = <Widget>[];
     for (var i = 0; i < kMaxVirtualDisplayCount; i++) {
       children.add(Obx(() => CkbMenuButton(
             value: virtualDisplays.contains(i + 1),
-            onChanged: privacyModeState.isNotEmpty
+            onChanged: pi.isPrivacyBlockingVirtualDisplay(privacyModeState.value)
                 ? null
                 : (bool? value) async {
                     if (value != null) {
@@ -1540,7 +1531,7 @@ List<Widget> getVirtualDisplayMenuChildren(
     }
     children.add(Divider());
     children.add(Obx(() => MenuButton(
-          onPressed: privacyModeState.isNotEmpty
+          onPressed: pi.isPrivacyBlockingVirtualDisplay(privacyModeState.value)
               ? null
               : () {
                   bind.sessionToggleVirtualDisplay(

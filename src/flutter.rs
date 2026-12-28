@@ -2019,11 +2019,16 @@ pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i3
                 session.set_option(virtual_display_key.to_owned(), "".to_owned());
             }
         } else {
-            let mut vdisplays = displays.split(',').collect::<Vec<_>>();
+            let mut vdisplays = displays
+                .split(',')
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>();
             let len = vdisplays.len();
             if index == 0 {
                 // 0 means we can't toggle the virtual display by index.
-                vdisplays.remove(vdisplays.len() - 1);
+                if !vdisplays.is_empty() {
+                    vdisplays.pop();
+                }
             } else {
                 if let Some(i) = vdisplays.iter().position(|&x| x == index.to_string()) {
                     vdisplays.remove(i);
@@ -2039,6 +2044,7 @@ pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i3
     } else {
         let mut vdisplays = displays
             .split(',')
+            .filter(|x| !x.is_empty())
             .map(|x| x.to_string())
             .collect::<Vec<_>>();
         let len = vdisplays.len();

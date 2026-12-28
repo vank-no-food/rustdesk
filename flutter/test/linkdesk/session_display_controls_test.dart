@@ -224,6 +224,28 @@ void main() {
       expect(added, isTrue);
       expect(removed, isTrue);
     });
+
+    testWidgets('renders and toggles auto virtual display pill', (tester) async {
+      bool? toggledTo;
+
+      await tester.pumpWidget(_wrapDark(
+        SessionVirtualDisplaySection(
+          isRustDeskIdd: true,
+          isAmyuniIdd: false,
+          activeRustDeskSlots: const [1],
+          amyuniCount: 0,
+          maxVirtualDisplays: 4,
+          privacyActive: false,
+          autoVirtualDisplay: true,
+          onToggleAutoVirtualDisplay: (v) => toggledTo = v,
+        ),
+      ));
+
+      expect(find.text('连接自动建屏：开'), findsOneWidget);
+      await tester.tap(find.text('连接自动建屏：开'));
+      await tester.pump();
+      expect(toggledTo, isFalse);
+    });
   });
 
   group('SessionQuickResolutionBanner', () {

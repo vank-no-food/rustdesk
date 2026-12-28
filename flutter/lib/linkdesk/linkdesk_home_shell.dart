@@ -19,6 +19,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'active_remote_sessions.dart';
 import 'apple_theme.dart';
+import 'auto_virtual_display.dart';
 import 'assist_center_view.dart';
 import 'desktop_thumbnail_store.dart';
 import 'device_dialogs.dart';
@@ -383,6 +384,33 @@ class _LinkDeskHomeShellState extends State<LinkDeskHomeShell>
     final st = _readDeviceOsPasswordState(device);
     if (st.password.isEmpty) return '未设置';
     return st.autoUnlock ? '已设置 · 自动解锁' : '已设置 · 手动解锁';
+  }
+
+  bool _readDeviceAutoVirtualDisplay(SmartDevice device) {
+    for (final target in _routeTargetsForDevice(device)) {
+      final raw = bind.mainGetPeerOptionSync(
+          id: target, key: kOptionAutoVirtualDisplay);
+      if (raw.isNotEmpty) {
+        return isAutoVirtualDisplayEnabled(raw);
+      }
+    }
+    return true;
+  }
+
+  Future<void> _setDeviceAutoVirtualDisplay(
+      SmartDevice device, bool enabled) async {
+    final targets = _routeTargetsForDevice(device);
+    for (final target in targets) {
+      await bind.mainSetPeerOption(
+        id: target,
+        key: kOptionAutoVirtualDisplay,
+        value: enabled ? 'Y' : 'N',
+      );
+    }
+    if (mounted) setState(() {});
+    showToast(enabled
+        ? '已为「${device.name}」开启连接自动虚拟屏'
+        : '已为「${device.name}」关闭连接自动虚拟屏');
   }
 
   Future<void> _openOsPasswordEditor(
@@ -1637,6 +1665,9 @@ class _LinkDeskHomeShellState extends State<LinkDeskHomeShell>
             osPasswordLabel: _osPasswordSummaryForDevice(device),
             onConfigureOsPassword: () =>
                 unawaited(_openOsPasswordEditor(context, device)),
+            autoVirtualDisplay: _readDeviceAutoVirtualDisplay(device),
+            onToggleAutoVirtualDisplay: (enabled) =>
+                unawaited(_setDeviceAutoVirtualDisplay(device, enabled)),
             onConnect: () => _connectSmartDevice(device),
             onFileTransfer: () =>
                 _connectSmartDevice(device, isFileTransfer: true),

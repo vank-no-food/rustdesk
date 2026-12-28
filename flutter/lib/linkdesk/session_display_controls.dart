@@ -156,6 +156,8 @@ class SessionVirtualDisplaySection extends StatelessWidget {
     required this.amyuniCount,
     required this.maxVirtualDisplays,
     required this.privacyActive,
+    this.autoVirtualDisplay,
+    this.onToggleAutoVirtualDisplay,
     this.onAddVirtualDisplay,
     this.onRemoveRustDeskSlot,
     this.onRemoveOneAmyuni,
@@ -168,6 +170,8 @@ class SessionVirtualDisplaySection extends StatelessWidget {
   final int amyuniCount;
   final int maxVirtualDisplays;
   final bool privacyActive;
+  final bool? autoVirtualDisplay;
+  final ValueChanged<bool>? onToggleAutoVirtualDisplay;
   final VoidCallback? onAddVirtualDisplay;
   final ValueChanged<int>? onRemoveRustDeskSlot;
   final VoidCallback? onRemoveOneAmyuni;
@@ -255,6 +259,16 @@ class SessionVirtualDisplaySection extends StatelessWidget {
               highlight: canAdd,
               onTap: canAdd ? onAddVirtualDisplay : null,
             ),
+            if (autoVirtualDisplay != null &&
+                onToggleAutoVirtualDisplay != null)
+              _DisplayActionPill(
+                icon: autoVirtualDisplay!
+                    ? Icons.auto_awesome_rounded
+                    : Icons.auto_awesome_outlined,
+                label: autoVirtualDisplay! ? '连接自动建屏：开' : '连接自动建屏：关',
+                active: autoVirtualDisplay!,
+                onTap: () => onToggleAutoVirtualDisplay!(!autoVirtualDisplay!),
+              ),
             if (isRustDeskIdd) ...[
               for (final slot in sortedSlots)
                 _DisplayActionPill(

@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/linkdesk/auto_virtual_display.dart';
 import 'package:flutter_hbb/linkdesk/desktop_thumbnail_store.dart';
 import 'package:flutter_hbb/mcp/mcp_utils.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
@@ -254,8 +255,12 @@ class FfiModel with ChangeNotifier {
 
   bool get keyboard => _permissions['keyboard'] != false;
 
+  final AutoVirtualDisplayTracker autoVirtualDisplay =
+      AutoVirtualDisplayTracker();
+
   clear() {
     _pi = PeerInfo();
+    autoVirtualDisplay.reset();
     mcpPendingStatus = null;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -1616,6 +1621,115 @@ class FfiModel with ChangeNotifier {
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
+      unawaited(_maybeTriggerAutoVirtualDisplay(sessionId, peerId));
+    }
+  }
+
+  Future<void> _maybeTriggerAutoVirtualDisplay(
+      SessionID sessionId, String peerId) async {
+    if (connType != ConnType.defaultConn) return;
+    if (!isDesktop && !isWebDesktop) return;
+    final opt = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionAutoVirtualDisplay);
+    final enabled = isAutoVirtualDisplayEnabled(opt);
+    String privacyImpl = '';
+    try {
+      privacyImpl = PrivacyModeState.find(peerId).value;
+    } catch (_) {}
+
+    final action = autoVirtualDisplay.onPeerInfoReady(
+      enabled: enabled,
+      isDefaultConn: connType == ConnType.defaultConn,
+      hasKeyboard: keyboard,
+      viewOnly: viewOnly,
+      isSlotBasedVdd: _pi.isSlotBasedVirtualDisplay,
+      isAmyuniVdd: _pi.isAmyuniIdd,
+      privacyBlocksVirtualDisplay:
+          _pi.isPrivacyBlockingVirtualDisplay(privacyImpl),
+      activeSlots: _pi.RustDeskVirtualDisplays,
+      displayIsVirtual: [
+        for (final d in _pi.displays) d.isVirtualDisplayResolution,
+      ],
+      currentDisplay: _pi.currentDisplay,
+      maxVirtualDisplays: kMaxVirtualDisplayCount,
+    );
+
+    if (action.type == AutoVirtualDisplayActionType.createSlot &&
+        action.slot != null) {
+      bind.sessionToggleVirtualDisplay(
+        sessionId: sessionId,
+        index: action.slot!,
+        on: true,
+      );
+      debugPrint(
+          '[LinkDesk] Auto virtual display requested slot=${action.slot} for $peerId');
+    } else if (action.type == AutoVirtualDisplayActionType.switchToDisplay &&
+        action.displayIndex != null) {
+      _switchAndAdaptVirtualDisplay(action.displayIndex!, sessionId, peerId);
+    }
+  }
+
+  void _switchAndAdaptVirtualDisplay(
+      int targetIdx, SessionID sessionId, String peerId) {
+    if (targetIdx < 0 || targetIdx >= _pi.displays.length) return;
+    bind.sessionSwitchDisplay(
+      isDesktop: isDesktop,
+      sessionId: sessionId,
+      value: Int32List.fromList([targetIdx]),
+    );
+    switchToNewDisplay(targetIdx, sessionId, peerId, updateCursorPos: false);
+    unawaited(_tryAdaptVirtualDisplayResolution(targetIdx, sessionId));
+  }
+
+  Future<void> _tryAdaptVirtualDisplayResolution(
+      int displayIdx, SessionID sessionId) async {
+    if (!isDesktop) return;
+    try {
+      final mainDisp = bind.mainGetMainDisplay();
+      if (mainDisp.isEmpty) return;
+      final map = jsonDecode(mainDisp) as Map<String, dynamic>;
+      final w = map['w'];
+      final h = map['h'];
+      if (w is! int || h is! int) return;
+      final target = computeAdaptiveVirtualResolution(w, h);
+      if (target == null) return;
+      if (displayIdx < 0 || displayIdx >= _pi.displays.length) return;
+      final d = _pi.displays[displayIdx];
+      final scale = d.scale > 0 ? d.scale : 1.0;
+      final curW = (d.width / scale).round();
+      final curH = (d.height / scale).round();
+      if (curW == target.width && curH == target.height) {
+        return;
+      }
+      await Future.delayed(const Duration(milliseconds: 250));
+      if (parent.target?.closed == true) return;
+      await bind.sessionChangeResolution(
+        sessionId: sessionId,
+        display: displayIdx,
+        width: target.width,
+        height: target.height,
+      );
+      debugPrint(
+          '[LinkDesk] Adapted virtual display $displayIdx to ${target.width}x${target.height}');
+    } catch (e) {
+      debugPrint('[LinkDesk] adapt virtual display resolution failed: $e');
+    }
+  }
+
+  Future<void> cleanupAutoVirtualDisplayOnClose(SessionID sessionId) async {
+    final slot = autoVirtualDisplay.takeSlotToCleanupOnClose();
+    if (slot == null) return;
+    try {
+      bind.sessionToggleVirtualDisplay(
+        sessionId: sessionId,
+        index: slot,
+        on: false,
+      );
+      await Future.delayed(const Duration(milliseconds: 120));
+      debugPrint(
+          '[LinkDesk] Cleaned up auto-created virtual display slot=$slot');
+    } catch (e) {
+      debugPrint('[LinkDesk] cleanup auto virtual display failed: $e');
     }
   }
 
@@ -1807,7 +1921,15 @@ class FfiModel with ChangeNotifier {
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
 
-      if (_pi.currentDisplay == kAllDisplayValue) {
+      final autoTarget = autoVirtualDisplay.onDisplaysUpdated(
+        displayIsVirtual: [
+          for (final d in _pi.displays) d.isVirtualDisplayResolution,
+        ],
+        currentDisplay: _pi.currentDisplay,
+      );
+      if (autoTarget != null) {
+        _switchAndAdaptVirtualDisplay(autoTarget, sessionId, peerId);
+      } else if (_pi.currentDisplay == kAllDisplayValue) {
         updateCurDisplay(sessionId);
         // to-do: What if the displays are changed?
       } else {
@@ -4527,6 +4649,9 @@ class FFI {
     shortcutModel.clear();
     await imageModel.update(null);
     cursorModel.clear();
+    if (closeSession) {
+      await ffiModel.cleanupAutoVirtualDisplayOnClose(sessionId);
+    }
     ffiModel.clear();
     canvasModel.clear();
     inputModel.resetModifiers();
@@ -4675,6 +4800,21 @@ class PeerInfo with ChangeNotifier {
       platformAdditions[kPlatformAdditionsIddImpl] == 'rustdesk_idd';
   bool get isAmyuniIdd =>
       platformAdditions[kPlatformAdditionsIddImpl] == 'amyuni_idd';
+  bool get isMacosVdd =>
+      platformAdditions[kPlatformAdditionsIddImpl] == 'macos_vdd';
+  bool get isSlotBasedVirtualDisplay => isRustDeskIdd || isMacosVdd;
+  bool get isVirtualDisplaySupported =>
+      (platform == kPeerPlatformWindows &&
+          isInstalled &&
+          (isRustDeskIdd || isAmyuniIdd)) ||
+      (platform == kPeerPlatformMacOS && isMacosVdd);
+
+  /// Only Windows privacy mode locks virtual display add/remove; macOS custom
+  /// overlay privacy mode coexists cleanly with CGVirtualDisplay.
+  bool isPrivacyBlockingVirtualDisplay(String privacyImpl) {
+    if (privacyImpl.isEmpty) return false;
+    return platform != kPeerPlatformMacOS;
+  }
 
   Display? tryGetDisplay({int? display}) {
     if (displays.isEmpty) {

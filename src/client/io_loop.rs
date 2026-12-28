@@ -120,9 +120,10 @@ struct ParsedPeerInfo {
 
 impl ParsedPeerInfo {
     fn is_support_virtual_display(&self) -> bool {
-        self.is_installed
+        (self.is_installed
             && self.platform == "Windows"
-            && (self.idd_impl == "rustdesk_idd" || self.idd_impl == "amyuni_idd")
+            && (self.idd_impl == "rustdesk_idd" || self.idd_impl == "amyuni_idd"))
+            || (self.platform == "Mac OS" && self.idd_impl == "macos_vdd")
     }
 }
 
@@ -1547,6 +1548,12 @@ impl<T: InvokeUiSession> Remote<T> {
         // The host refuses virtual displays without keyboard permission; the saved ones stay for a
         // later connection that has it.
         if lc.view_only.v || !*self.handler.server_keyboard_enabled.read().unwrap() {
+            return;
+        }
+        // When auto-virtual-display is enabled (default), the UI controller creates and switches
+        // to a fresh virtual display on connect and cleans it up on disconnect, so skip replaying
+        // stale manual virtual-display slots here.
+        if lc.get_option("auto-virtual-display") != "N" {
             return;
         }
         let displays = lc.get_option("virtual-display");

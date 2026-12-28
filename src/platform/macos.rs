@@ -132,6 +132,17 @@ extern "C" {
     fn majorVersion() -> u32;
     fn MacGetMode(display: u32, width: *mut u32, height: *mut u32) -> BOOL;
     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;
+    fn MacVirtualDisplayIsSupported() -> BOOL;
+    fn MacVirtualDisplayCreate(
+        slot: u32,
+        width: u32,
+        height: u32,
+        hidpi: bool,
+        out_display_id: *mut u32,
+    ) -> BOOL;
+    fn MacVirtualDisplayDestroy(slot: u32) -> BOOL;
+    fn MacVirtualDisplayDestroyAll() -> BOOL;
+    fn MacVirtualDisplayIsVirtual(display_id: u32) -> BOOL;
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
 }
@@ -2162,6 +2173,37 @@ pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> Re
         }
     }
     Ok(())
+}
+
+pub fn is_virtual_display_supported() -> bool {
+    unsafe { MacVirtualDisplayIsSupported() == YES }
+}
+
+pub fn create_virtual_display(
+    slot: u32,
+    width: u32,
+    height: u32,
+    hidpi: bool,
+) -> ResultType<u32> {
+    let mut display_id: u32 = 0;
+    let ok = unsafe { MacVirtualDisplayCreate(slot, width, height, hidpi, &mut display_id) };
+    if ok == YES && display_id != 0 {
+        Ok(display_id)
+    } else {
+        bail!("MacVirtualDisplayCreate failed for slot {}", slot);
+    }
+}
+
+pub fn destroy_virtual_display(slot: u32) -> bool {
+    unsafe { MacVirtualDisplayDestroy(slot) == YES }
+}
+
+pub fn destroy_all_virtual_displays() -> bool {
+    unsafe { MacVirtualDisplayDestroyAll() == YES }
+}
+
+pub fn is_virtual_display_id(display_id: u32) -> bool {
+    unsafe { MacVirtualDisplayIsVirtual(display_id) == YES }
 }
 
 pub fn check_super_user_permission() -> ResultType<bool> {

@@ -206,7 +206,29 @@ CFArrayRef getAllModes(CGDirectDisplayID display) {
     return allModes;
 }
 
+extern "C" bool MacVirtualDisplayIsVirtual(uint32_t display_id);
+extern "C" bool MacVirtualDisplayGetSize(uint32_t display_id, uint32_t *width, uint32_t *height);
+extern "C" bool MacVirtualDisplaySetMode(uint32_t display_id, uint32_t width, uint32_t height, bool hidpi);
+
+static const uint32_t kVirtualDisplayPresetModes[][2] = {
+    {3840, 2160},
+    {2560, 1600},
+    {2560, 1440},
+    {1920, 1200},
+    {1920, 1080},
+    {1600, 900},
+    {1440, 900},
+    {1280, 800},
+    {1280, 720},
+};
+static const uint32_t kVirtualDisplayPresetModeCount =
+    sizeof(kVirtualDisplayPresetModes) / sizeof(kVirtualDisplayPresetModes[0]);
+
 extern "C" bool MacGetModeNum(CGDirectDisplayID display, uint32_t *numModes) {
+    if (MacVirtualDisplayIsVirtual(display)) {
+        *numModes = kVirtualDisplayPresetModeCount + 1;
+        return true;
+    }
     CFArrayRef allModes = getAllModes(display);
     if (allModes == NULL) {
         return false;
@@ -217,6 +239,31 @@ extern "C" bool MacGetModeNum(CGDirectDisplayID display, uint32_t *numModes) {
 }
 
 extern "C" bool MacGetModes(CGDirectDisplayID display, uint32_t *widths, uint32_t *heights, bool *hidpis, uint32_t max, uint32_t *numModes) {
+    if (MacVirtualDisplayIsVirtual(display)) {
+        uint32_t curW = 0, curH = 0;
+        bool hasCur = MacVirtualDisplayGetSize(display, &curW, &curH);
+        uint32_t realNum = 0;
+        bool curIncluded = false;
+        for (uint32_t i = 0; i < kVirtualDisplayPresetModeCount && realNum < max; i++) {
+            uint32_t pw = kVirtualDisplayPresetModes[i][0];
+            uint32_t ph = kVirtualDisplayPresetModes[i][1];
+            if (hasCur && pw == curW && ph == curH) {
+                curIncluded = true;
+            }
+            widths[realNum] = pw;
+            heights[realNum] = ph;
+            hidpis[realNum] = true;
+            realNum++;
+        }
+        if (hasCur && !curIncluded && curW > 0 && curH > 0 && realNum < max) {
+            widths[realNum] = curW;
+            heights[realNum] = curH;
+            hidpis[realNum] = true;
+            realNum++;
+        }
+        *numModes = realNum;
+        return true;
+    }
     CGDisplayModeRef currentMode = CGDisplayCopyDisplayMode(display);
     if (currentMode == NULL) {
         return false;
@@ -245,6 +292,17 @@ extern "C" bool MacGetModes(CGDirectDisplayID display, uint32_t *widths, uint32_
 }
 
 extern "C" bool MacGetMode(CGDirectDisplayID display, uint32_t *width, uint32_t *height) {
+    if (MacVirtualDisplayIsVirtual(display)) {
+        if (MacVirtualDisplayGetSize(display, width, height) && *width > 0 && *height > 0) {
+            return true;
+        }
+        CGRect bounds = CGDisplayBounds(display);
+        if (bounds.size.width > 0 && bounds.size.height > 0) {
+            *width = (uint32_t)bounds.size.width;
+            *height = (uint32_t)bounds.size.height;
+            return true;
+        }
+    }
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
     if (mode == NULL) {
         return false;
@@ -282,6 +340,9 @@ static bool setDisplayToMode(CGDirectDisplayID display, CGDisplayModeRef mode) {
 // If `tryHiDPI` is false, it sets the display to the first mode with the same resolution, no matter if it's HiDPI or not.
 extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t height, bool tryHiDPI)
 {
+    if (MacVirtualDisplayIsVirtual(display)) {
+        return MacVirtualDisplaySetMode(display, width, height, tryHiDPI);
+    }
     bool ret = false;
     CGDisplayModeRef currentMode = CGDisplayCopyDisplayMode(display);
     if (currentMode == NULL) {
@@ -1804,4 +1865,350 @@ extern "C" void MacSCCapturerDestroy(void *capturer) {
 #else
     (void)capturer;
 #endif
+}
+
+// ============================================================================
+// macOS Virtual Display via CoreGraphics CGVirtualDisplay (dynamic runtime lookup)
+// ============================================================================
+@protocol RustDeskCGVirtualDisplayModeProto <NSObject>
+- (instancetype)initWithWidth:(unsigned int)width
+                       height:(unsigned int)height
+                  refreshRate:(double)refreshRate;
+@end
+
+@protocol RustDeskCGVirtualDisplayProto <NSObject>
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (BOOL)applySettings:(id)settings;
+@end
+
+namespace {
+
+struct MacVirtualDisplayEntry {
+    id display = nil; // retained in MRC
+    dispatch_queue_t queue = nullptr; // owned in MRC
+    CGDirectDisplayID display_id = 0;
+    uint32_t width = 1920;
+    uint32_t height = 1080;
+    bool hidpi = true;
+};
+
+std::mutex g_virtualDisplaysMutex;
+std::map<uint32_t, MacVirtualDisplayEntry> g_virtualDisplays;
+std::once_flag g_virtualDisplayAtExitFlag;
+
+void ClampVirtualDisplayDimensions(uint32_t &width, uint32_t &height) {
+    if (width == 0 || height == 0) {
+        width = 1920;
+        height = 1080;
+    }
+    if (width < 640) width = 640;
+    if (width > 3840) width = 3840;
+    if (height < 480) height = 480;
+    if (height > 2160) height = 2160;
+    // Keep even pixel dimensions so hardware video encoders never reject odd frames.
+    width &= ~1u;
+    height &= ~1u;
+}
+
+bool IsDisplayOnline(CGDirectDisplayID target) {
+    if (target == 0) return false;
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ids[i] == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void WaitForDisplayOnlineState(CGDirectDisplayID target, bool expectedOnline, int timeoutMs) {
+    if (target == 0) return;
+    int waited = 0;
+    while (waited < timeoutMs) {
+        if (IsDisplayOnline(target) == expectedOnline) {
+            return;
+        }
+        usleep(25000);
+        waited += 25;
+    }
+}
+
+id BuildVirtualDisplaySettings(uint32_t width, uint32_t height, bool hidpi) {
+    Class clsSettings = NSClassFromString(@"CGVirtualDisplaySettings");
+    Class clsMode = NSClassFromString(@"CGVirtualDisplayMode");
+    if (!clsSettings || !clsMode) {
+        return nil;
+    }
+    id mode = [[(id<RustDeskCGVirtualDisplayModeProto>)[clsMode alloc]
+        initWithWidth:(unsigned int)width
+               height:(unsigned int)height
+          refreshRate:60.0] autorelease];
+    if (!mode) {
+        return nil;
+    }
+    id settings = [[[clsSettings alloc] init] autorelease];
+    if (!settings) {
+        return nil;
+    }
+    [settings setValue:@(hidpi ? 1u : 0u) forKey:@"hiDPI"];
+    [settings setValue:@[mode] forKey:@"modes"];
+    return settings;
+}
+
+} // namespace
+
+extern "C" bool MacVirtualDisplayDestroyAll();
+
+extern "C" bool MacVirtualDisplayIsSupported() {
+    @autoreleasepool {
+        return NSClassFromString(@"CGVirtualDisplayDescriptor") != nil &&
+               NSClassFromString(@"CGVirtualDisplaySettings") != nil &&
+               NSClassFromString(@"CGVirtualDisplayMode") != nil &&
+               NSClassFromString(@"CGVirtualDisplay") != nil;
+    }
+}
+
+extern "C" bool MacVirtualDisplayCreate(
+    uint32_t slot,
+    uint32_t width,
+    uint32_t height,
+    bool hidpi,
+    uint32_t *out_display_id
+) {
+    @autoreleasepool {
+        if (!MacVirtualDisplayIsSupported()) {
+            return false;
+        }
+        ClampVirtualDisplayDimensions(width, height);
+
+        std::call_once(g_virtualDisplayAtExitFlag, []() {
+            std::atexit([]() { MacVirtualDisplayDestroyAll(); });
+        });
+
+        // If the slot already exists, update its mode in place.
+        {
+            std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+            auto it = g_virtualDisplays.find(slot);
+            if (it != g_virtualDisplays.end() && it->second.display != nil) {
+                id settings = BuildVirtualDisplaySettings(width, height, hidpi);
+                if (settings && [(id<RustDeskCGVirtualDisplayProto>)it->second.display applySettings:settings]) {
+                    it->second.width = width;
+                    it->second.height = height;
+                    it->second.hidpi = hidpi;
+                }
+                if (out_display_id) {
+                    *out_display_id = it->second.display_id;
+                }
+                return true;
+            }
+        }
+
+        Class clsDesc = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class clsDisplay = NSClassFromString(@"CGVirtualDisplay");
+        if (!clsDesc || !clsDisplay) {
+            return false;
+        }
+
+        std::string queueLabel = "com.carriez.rustdesk.vdd.slot" + std::to_string(slot);
+        dispatch_queue_t q = dispatch_queue_create(queueLabel.c_str(), DISPATCH_QUEUE_SERIAL);
+        if (!q) {
+            return false;
+        }
+
+        id desc = [[[clsDesc alloc] init] autorelease];
+        if (!desc) {
+            dispatch_release(q);
+            return false;
+        }
+
+        NSString *name = [NSString stringWithFormat:@"RustDesk Virtual Display %u", slot];
+        [desc setValue:name forKey:@"name"];
+        [desc setValue:@(3840u) forKey:@"maxPixelsWide"];
+        [desc setValue:@(2160u) forKey:@"maxPixelsHigh"];
+        [desc setValue:[NSValue valueWithSize:NSMakeSize(600, 340)] forKey:@"sizeInMillimeters"];
+        [desc setValue:@(0x5244u) forKey:@"vendorID"];
+        [desc setValue:@((unsigned int)(0x1000u + slot)) forKey:@"productID"];
+        [desc setValue:@((unsigned int)(100u + slot)) forKey:@"serialNum"];
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.6400, 0.3300)] forKey:@"redPrimary"];
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.3000, 0.6000)] forKey:@"greenPrimary"];
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.1500, 0.0600)] forKey:@"bluePrimary"];
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.3127, 0.3290)] forKey:@"whitePoint"];
+        [desc setValue:(id)q forKey:@"queue"];
+
+        id display = [(id<RustDeskCGVirtualDisplayProto>)[clsDisplay alloc] initWithDescriptor:desc];
+        if (!display) {
+            dispatch_release(q);
+            return false;
+        }
+
+        CGDirectDisplayID did = (CGDirectDisplayID)[[display valueForKey:@"displayID"] unsignedIntValue];
+        id settings = BuildVirtualDisplaySettings(width, height, hidpi);
+        if (!settings || ![(id<RustDeskCGVirtualDisplayProto>)display applySettings:settings]) {
+            [display release];
+            dispatch_release(q);
+            return false;
+        }
+
+        id oldDisplay = nil;
+        dispatch_queue_t oldQueue = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+            auto it = g_virtualDisplays.find(slot);
+            if (it != g_virtualDisplays.end()) {
+                oldDisplay = it->second.display;
+                oldQueue = it->second.queue;
+            }
+            MacVirtualDisplayEntry entry;
+            entry.display = display;
+            entry.queue = q;
+            entry.display_id = did;
+            entry.width = width;
+            entry.height = height;
+            entry.hidpi = hidpi;
+            g_virtualDisplays[slot] = entry;
+        }
+        if (oldDisplay) {
+            [oldDisplay release];
+        }
+        if (oldQueue) {
+            dispatch_release(oldQueue);
+        }
+
+        WaitForDisplayOnlineState(did, true, 1200);
+
+        if (out_display_id) {
+            *out_display_id = did;
+        }
+        return did != 0;
+    }
+}
+
+extern "C" bool MacVirtualDisplayDestroy(uint32_t slot) {
+    @autoreleasepool {
+        id display = nil;
+        dispatch_queue_t q = nullptr;
+        CGDirectDisplayID did = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+            auto it = g_virtualDisplays.find(slot);
+            if (it == g_virtualDisplays.end()) {
+                return false;
+            }
+            display = it->second.display;
+            q = it->second.queue;
+            did = it->second.display_id;
+            g_virtualDisplays.erase(it);
+        }
+        if (display) {
+            [display release];
+        }
+        if (q) {
+            dispatch_release(q);
+        }
+        WaitForDisplayOnlineState(did, false, 800);
+        return true;
+    }
+}
+
+extern "C" bool MacVirtualDisplayDestroyAll() {
+    @autoreleasepool {
+        std::vector<MacVirtualDisplayEntry> removed;
+        {
+            std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+            if (g_virtualDisplays.empty()) {
+                return true;
+            }
+            removed.reserve(g_virtualDisplays.size());
+            for (auto &kv : g_virtualDisplays) {
+                removed.push_back(kv.second);
+            }
+            g_virtualDisplays.clear();
+        }
+        for (auto &entry : removed) {
+            if (entry.display) {
+                [entry.display release];
+            }
+            if (entry.queue) {
+                dispatch_release(entry.queue);
+            }
+        }
+        for (const auto &entry : removed) {
+            WaitForDisplayOnlineState(entry.display_id, false, 800);
+        }
+        return true;
+    }
+}
+
+extern "C" bool MacVirtualDisplaySetMode(
+    uint32_t display_id,
+    uint32_t width,
+    uint32_t height,
+    bool hidpi
+) {
+    @autoreleasepool {
+        ClampVirtualDisplayDimensions(width, height);
+        id display = nil;
+        uint32_t targetSlot = 0;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+            for (auto &kv : g_virtualDisplays) {
+                if (kv.second.display_id == display_id && kv.second.display != nil) {
+                    display = [kv.second.display retain];
+                    targetSlot = kv.first;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found || !display) {
+            return false;
+        }
+        id settings = BuildVirtualDisplaySettings(width, height, hidpi);
+        BOOL ok = settings != nil &&
+                  [(id<RustDeskCGVirtualDisplayProto>)display applySettings:settings];
+        [display release];
+        if (!ok) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+            auto it = g_virtualDisplays.find(targetSlot);
+            if (it != g_virtualDisplays.end() && it->second.display_id == display_id) {
+                it->second.width = width;
+                it->second.height = height;
+                it->second.hidpi = hidpi;
+            }
+        }
+        usleep(120000);
+        return true;
+    }
+}
+
+extern "C" bool MacVirtualDisplayIsVirtual(uint32_t display_id) {
+    if (display_id == 0) return false;
+    std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+    for (const auto &kv : g_virtualDisplays) {
+        if (kv.second.display_id == display_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+extern "C" bool MacVirtualDisplayGetSize(uint32_t display_id, uint32_t *width, uint32_t *height) {
+    if (display_id == 0) return false;
+    std::lock_guard<std::mutex> lock(g_virtualDisplaysMutex);
+    for (const auto &kv : g_virtualDisplays) {
+        if (kv.second.display_id == display_id) {
+            if (width) *width = kv.second.width;
+            if (height) *height = kv.second.height;
+            return true;
+        }
+    }
+    return false;
 }

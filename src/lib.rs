@@ -79,7 +79,7 @@ pub mod clipboard_file;
 pub mod privacy_mode;
 pub mod controlled_indicator;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod virtual_display_manager;
 
 mod kcp_stream;

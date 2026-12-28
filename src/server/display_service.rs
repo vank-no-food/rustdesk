@@ -2,7 +2,7 @@ use super::*;
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::virtual_display_manager;
 #[cfg(windows)]
 use hbb_common::get_version_number;
@@ -644,6 +644,14 @@ fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
         pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let m = crate::virtual_display_manager::get_platform_additions();
+        if !m.is_empty() {
+            pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
+        }
+    }
+
     // current_display should not be used in server.
     // It is set to 0 for compatibility with old clients.
     pi.current_display = 0;
@@ -744,7 +752,10 @@ pub(super) fn get_original_resolution(
     #[cfg(windows)]
     let is_rustdesk_virtual_display =
         crate::virtual_display_manager::rustdesk_idd::is_virtual_display(&display_name);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let is_rustdesk_virtual_display =
+        crate::virtual_display_manager::macos_vdd::is_virtual_display(&display_name);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let is_rustdesk_virtual_display = false;
     Some(if is_rustdesk_virtual_display {
         Resolution {
@@ -992,7 +1003,22 @@ fn no_displays(displays: &Vec<Display>) -> bool {
 }
 
 #[inline]
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn try_get_displays() -> ResultType<Vec<Display>> {
+    let mut displays = Display::all()?;
+    if displays.is_empty() && virtual_display_manager::is_virtual_display_supported() {
+        log::info!("No active macOS displays detected (headless/clamshell), creating virtual display");
+        if let Err(e) = virtual_display_manager::plug_in_headless() {
+            log::error!("Failed to plug in macOS headless virtual display: {}", e);
+        } else {
+            displays = Display::all()?;
+        }
+    }
+    Ok(displays)
+}
+
+#[inline]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
     Ok(Display::all()?)
 }

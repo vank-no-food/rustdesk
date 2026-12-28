@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod win_vdd {
 use base::platform::windows::is_windows_version_or_greater;
 use hbb_common::{bail, ResultType};
 
@@ -1214,3 +1216,236 @@ mod windows {
         display_drivers
     }
 }
+}
+
+#[cfg(windows)]
+pub use win_vdd::*;
+
+#[cfg(target_os = "macos")]
+mod mac_vdd {
+    use hbb_common::{bail, lazy_static, log, ResultType};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    pub const IDD_IMPL_MACOS: &str = "macos_vdd";
+    const IDD_PLUG_OUT_ALL_INDEX: i32 = -1;
+    const VIRTUAL_DISPLAY_SLOT_HEADLESS: u32 = 0;
+    const VIRTUAL_DISPLAY_SLOT_MIN: u32 = 1;
+    const VIRTUAL_DISPLAY_SLOT_MAX: u32 = 4;
+    const DEFAULT_WIDTH: u32 = 1920;
+    const DEFAULT_HEIGHT: u32 = 1080;
+
+    #[derive(Default)]
+    struct MacVirtualDisplayState {
+        headless_display_id: Option<u32>,
+        peer_slots: BTreeMap<u32, u32>,
+    }
+
+    impl MacVirtualDisplayState {
+        fn next_available_slot(&self) -> Option<u32> {
+            (VIRTUAL_DISPLAY_SLOT_MIN..=VIRTUAL_DISPLAY_SLOT_MAX)
+                .find(|slot| !self.peer_slots.contains_key(slot))
+        }
+
+        fn active_peer_slots(&self) -> Vec<u32> {
+            self.peer_slots.keys().copied().collect()
+        }
+
+        fn is_tracked_display_id(&self, display_id: u32) -> bool {
+            self.headless_display_id == Some(display_id)
+                || self.peer_slots.values().any(|&id| id == display_id)
+        }
+    }
+
+    lazy_static::lazy_static! {
+        static ref MAC_VDD_STATE: Mutex<MacVirtualDisplayState> =
+            Mutex::new(MacVirtualDisplayState::default());
+    }
+
+    pub fn is_virtual_display_supported() -> bool {
+        crate::platform::macos::is_virtual_display_supported()
+    }
+
+    pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        if !is_virtual_display_supported() {
+            return map;
+        }
+        map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL_MACOS));
+        let slots = macos_vdd::get_virtual_displays();
+        if !slots.is_empty() {
+            map.insert(
+                "rustdesk_virtual_displays".into(),
+                serde_json::json!(slots),
+            );
+        }
+        map
+    }
+
+    pub fn plug_in_headless() -> ResultType<()> {
+        if !is_virtual_display_supported() {
+            bail!("CGVirtualDisplay is unavailable on this macOS version.");
+        }
+        {
+            let state = MAC_VDD_STATE.lock().unwrap();
+            if state.headless_display_id.is_some() {
+                return Ok(());
+            }
+        }
+        let display_id = crate::platform::macos::create_virtual_display(
+            VIRTUAL_DISPLAY_SLOT_HEADLESS,
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+            true,
+        )?;
+        let mut state = MAC_VDD_STATE.lock().unwrap();
+        state.headless_display_id = Some(display_id);
+        log::info!(
+            "Created macOS headless virtual display (slot={}, display_id={})",
+            VIRTUAL_DISPLAY_SLOT_HEADLESS,
+            display_id
+        );
+        Ok(())
+    }
+
+    pub fn plug_in_monitor(idx: u32) -> ResultType<()> {
+        if !is_virtual_display_supported() {
+            bail!("CGVirtualDisplay is unavailable on this macOS version.");
+        }
+        let slot = {
+            let state = MAC_VDD_STATE.lock().unwrap();
+            if idx == 0 {
+                match state.next_available_slot() {
+                    Some(s) => s,
+                    None => bail!(
+                        "Virtual display limit reached (max {})",
+                        VIRTUAL_DISPLAY_SLOT_MAX
+                    ),
+                }
+            } else if idx > VIRTUAL_DISPLAY_SLOT_MAX {
+                bail!(
+                    "Invalid virtual display slot {} (max {})",
+                    idx,
+                    VIRTUAL_DISPLAY_SLOT_MAX
+                );
+            } else {
+                if state.peer_slots.contains_key(&idx) {
+                    return Ok(());
+                }
+                idx
+            }
+        };
+
+        let display_id = crate::platform::macos::create_virtual_display(
+            slot,
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+            true,
+        )?;
+        let mut state = MAC_VDD_STATE.lock().unwrap();
+        state.peer_slots.insert(slot, display_id);
+        log::info!(
+            "Created macOS virtual display (slot={}, display_id={})",
+            slot,
+            display_id
+        );
+        Ok(())
+    }
+
+    pub fn plug_out_monitor(index: i32, force_all: bool, _force_one: bool) -> ResultType<()> {
+        let slots_to_remove: Vec<u32> = {
+            let mut state = MAC_VDD_STATE.lock().unwrap();
+            if force_all || index == IDD_PLUG_OUT_ALL_INDEX {
+                let all: Vec<u32> = state.peer_slots.keys().copied().collect();
+                state.peer_slots.clear();
+                all
+            } else if index == 0 {
+                match state.peer_slots.keys().next_back().copied() {
+                    Some(last) => {
+                        state.peer_slots.remove(&last);
+                        vec![last]
+                    }
+                    None => Vec::new(),
+                }
+            } else {
+                let slot = index as u32;
+                if state.peer_slots.remove(&slot).is_some() {
+                    vec![slot]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+
+        for slot in slots_to_remove {
+            crate::platform::macos::destroy_virtual_display(slot);
+            log::info!("Destroyed macOS virtual display (slot={})", slot);
+        }
+        Ok(())
+    }
+
+    pub fn reset_all() -> ResultType<()> {
+        let had_any = {
+            let mut state = MAC_VDD_STATE.lock().unwrap();
+            let any = state.headless_display_id.is_some() || !state.peer_slots.is_empty();
+            state.headless_display_id = None;
+            state.peer_slots.clear();
+            any
+        };
+        if had_any {
+            crate::platform::macos::destroy_all_virtual_displays();
+            log::info!("Destroyed all macOS virtual displays");
+        }
+        Ok(())
+    }
+
+    pub mod macos_vdd {
+        use super::*;
+
+        pub fn get_virtual_displays() -> Vec<u32> {
+            MAC_VDD_STATE.lock().unwrap().active_peer_slots()
+        }
+
+        pub fn is_virtual_display(display_name: &str) -> bool {
+            let Ok(display_id) = display_name.parse::<u32>() else {
+                return false;
+            };
+            if MAC_VDD_STATE
+                .lock()
+                .unwrap()
+                .is_tracked_display_id(display_id)
+            {
+                return true;
+            }
+            crate::platform::macos::is_virtual_display_id(display_id)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn slot_allocation_picks_smallest_free_slot_and_tracks_ids() {
+            let mut state = MacVirtualDisplayState::default();
+            assert_eq!(state.next_available_slot(), Some(1));
+            state.peer_slots.insert(1, 101);
+            state.peer_slots.insert(3, 103);
+            assert_eq!(state.next_available_slot(), Some(2));
+            assert_eq!(state.active_peer_slots(), vec![1, 3]);
+            assert!(state.is_tracked_display_id(101));
+            assert!(!state.is_tracked_display_id(999));
+
+            state.peer_slots.insert(2, 102);
+            state.peer_slots.insert(4, 104);
+            assert_eq!(state.next_available_slot(), None);
+
+            state.headless_display_id = Some(100);
+            assert!(state.is_tracked_display_id(100));
+            assert_eq!(state.active_peer_slots(), vec![1, 2, 3, 4]);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac_vdd::*;

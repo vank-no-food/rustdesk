@@ -71,7 +71,7 @@ use system_shutdown;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
@@ -2140,6 +2140,10 @@ impl Connection<'_> {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            #[cfg(target_os = "macos")]
+            {
+                platform_additions.extend(virtual_display_manager::get_platform_additions());
+            }
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
@@ -4144,7 +4148,7 @@ impl Connection<'_> {
                         let set = displays.set.iter().map(|d| *d as usize).collect::<Vec<_>>();
                         self.capture_displays(&add, &sub, &set).await;
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
                         if !self.view_camera {
                             self.toggle_virtual_display(t).await;
@@ -5051,7 +5055,7 @@ impl Connection<'_> {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     async fn toggle_virtual_display(&mut self, t: ToggleVirtualDisplay) {
         let make_msg = |text: String| {
             let mut msg_out = Message::new();
@@ -5074,17 +5078,25 @@ impl Connection<'_> {
 
         if t.on {
             if !virtual_display_manager::is_virtual_display_supported() {
-                self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
-                    .await;
+                #[cfg(windows)]
+                let tip = "idd_not_support_under_win10_2004_tip".to_string();
+                #[cfg(target_os = "macos")]
+                let tip = "Virtual display is not supported on this macOS version.".to_string();
+                self.send(make_msg(tip)).await;
             } else {
-                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
-                {
+                #[cfg(windows)]
+                let plug_res = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new());
+                #[cfg(target_os = "macos")]
+                let plug_res = virtual_display_manager::plug_in_monitor(t.display as _);
+                if let Err(e) = plug_res {
                     log::error!("Failed to plug in virtual display: {}", e);
                     self.send(make_msg(format!(
                         "Failed to plug in virtual display: {}",
                         e
                     )))
                     .await;
+                } else {
+                    let _ = display_service::check_displays_changed();
                 }
             }
         } else {
@@ -5095,6 +5107,8 @@ impl Connection<'_> {
                     e
                 )))
                 .await;
+            } else {
+                let _ = display_service::check_displays_changed();
             }
         }
     }
@@ -5128,6 +5142,10 @@ impl Connection<'_> {
                     let mut record_changed = true;
                     #[cfg(windows)]
                     if virtual_display_manager::amyuni_idd::is_my_display(&name) {
+                        record_changed = false;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if virtual_display_manager::macos_vdd::is_virtual_display(&name) {
                         record_changed = false;
                     }
                     #[cfg(not(target_os = "macos"))]
@@ -7458,7 +7476,7 @@ mod raii {
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let _ = virtual_display_manager::reset_all();
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {

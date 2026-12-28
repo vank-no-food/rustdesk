@@ -295,6 +295,8 @@ class DeviceWorkbenchView extends StatefulWidget {
     this.onWakeOnLan,
     this.osPasswordLabel,
     this.onConfigureOsPassword,
+    this.autoVirtualDisplay,
+    this.onToggleAutoVirtualDisplay,
     required this.onConnect,
     required this.onFileTransfer,
     required this.onTerminal,
@@ -321,6 +323,8 @@ class DeviceWorkbenchView extends StatefulWidget {
   final VoidCallback? onWakeOnLan;
   final String? osPasswordLabel;
   final VoidCallback? onConfigureOsPassword;
+  final bool? autoVirtualDisplay;
+  final ValueChanged<bool>? onToggleAutoVirtualDisplay;
   final VoidCallback onConnect;
   final VoidCallback onFileTransfer;
   final VoidCallback onTerminal;
@@ -971,6 +975,43 @@ class _DeviceWorkbenchViewState extends State<DeviceWorkbenchView> {
                 ),
               ),
             ),
+            if (widget.autoVirtualDisplay != null &&
+                widget.onToggleAutoVirtualDisplay != null) ...[
+              const SizedBox(height: GdeskSpace.sm),
+              Divider(height: 1, color: p.hairline),
+              const SizedBox(height: GdeskSpace.sm),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '连接自动建虚拟屏',
+                          style: AppleText.caption(p, size: 12)
+                              .copyWith(color: p.ink),
+                        ),
+                        Text(
+                          '连上自动建独立虚拟屏并切换，断开自动清理',
+                          style: AppleText.caption(p, size: 10.5)
+                              .copyWith(color: p.inkTertiary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Transform.scale(
+                    scale: 0.80,
+                    alignment: Alignment.centerRight,
+                    child: CupertinoSwitch(
+                      value: widget.autoVirtualDisplay!,
+                      activeColor: p.green,
+                      onChanged: widget.onToggleAutoVirtualDisplay,
+                    ),
+                  ),
+                ],
+              ),
+            ],
             if (widget.onConfigureOsPassword != null) ...[
               const SizedBox(height: GdeskSpace.sm),
               Divider(height: 1, color: p.hairline),

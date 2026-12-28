@@ -13,6 +13,7 @@ import 'package:flutter_hbb/utils/scale.dart';
 import 'package:get/get.dart';
 
 import 'apple_theme.dart';
+import 'auto_virtual_display.dart';
 import 'remote_session_chrome.dart';
 import 'session_display_controls.dart';
 import 'session_safety_dialogs.dart';
@@ -50,6 +51,7 @@ class _SessionDisplayPopoverState extends State<SessionDisplayPopover> {
   List<String> _availableCodecs = const ['auto', 'vp9'];
   Resolution? _localResolution;
   int _localMonitorCount = 1;
+  bool _autoVirtualDisplay = true;
   bool _showAdvanced = false;
   bool _loading = true;
 
@@ -72,6 +74,7 @@ class _SessionDisplayPopoverState extends State<SessionDisplayPopover> {
         bind.sessionGetOption(sessionId: sid, arg: 'custom-fps'),
         bind.sessionGetOption(sessionId: sid, arg: kOptionCodecPreference),
         bind.sessionAlternativeCodecs(sessionId: sid),
+        bind.sessionGetOption(sessionId: sid, arg: kOptionAutoVirtualDisplay),
       ]);
       final customScale = await getSessionCustomScalePercent(sid);
       final customQualityRaw =
@@ -157,6 +160,7 @@ class _SessionDisplayPopoverState extends State<SessionDisplayPopover> {
             bind.sessionGetToggleOptionSync(sessionId: sid, arg: kOptionI444);
         _localResolution = localRes;
         _localMonitorCount = localMonitors;
+        _autoVirtualDisplay = isAutoVirtualDisplayEnabled(results[6]);
         _loading = false;
       });
     } catch (_) {
@@ -759,14 +763,26 @@ class _SessionDisplayPopoverState extends State<SessionDisplayPopover> {
                   isRestoreOriginal: true,
                 )),
               ),
-            ...pi.resolutions.take(8).map((r) {
-              final active = r.width == curW && r.height == curH;
-              return _DarkChip(
-                label: '${r.width}×${r.height}',
-                active: active,
-                onTap: () => unawaited(_changeResolution(r.width, r.height)),
-              );
-            }),
+            ...(() {
+              final list = <Resolution>[...pi.resolutions.take(8)];
+              if (ffi.ffiModel.isVirtualDisplayResolution) {
+                for (final preset in kVirtualDisplayQuickResolutions) {
+                  final exists = list.any((r) =>
+                      r.width == preset.width && r.height == preset.height);
+                  if (!exists) {
+                    list.add(Resolution(preset.width, preset.height));
+                  }
+                }
+              }
+              return list.map((r) {
+                final active = r.width == curW && r.height == curH;
+                return _DarkChip(
+                  label: '${r.width}×${r.height}',
+                  active: active,
+                  onTap: () => unawaited(_changeResolution(r.width, r.height)),
+                );
+              });
+            })(),
           ],
         ),
       ],
@@ -830,20 +846,34 @@ class _SessionDisplayPopoverState extends State<SessionDisplayPopover> {
         if (hasVirtual) ...[
           if (hasMulti) const SizedBox(height: 10),
           Obx(() {
-            final privacyActive = privacyState.isNotEmpty;
-            final rustDeskSlots =
-                pi.isRustDeskIdd ? pi.RustDeskVirtualDisplays : const <int>[];
+            final privacyActive =
+                pi.isPrivacyBlockingVirtualDisplay(privacyState.value);
+            final rustDeskSlots = pi.isSlotBasedVirtualDisplay
+                ? pi.RustDeskVirtualDisplays
+                : const <int>[];
             final amyuniCount =
                 pi.isAmyuniIdd ? pi.amyuniVirtualDisplayCount : 0;
             return SessionVirtualDisplaySection(
-              isRustDeskIdd: pi.isRustDeskIdd,
+              isRustDeskIdd: pi.isSlotBasedVirtualDisplay,
               isAmyuniIdd: pi.isAmyuniIdd,
               activeRustDeskSlots: rustDeskSlots,
               amyuniCount: amyuniCount,
               maxVirtualDisplays: kMaxVirtualDisplayCount,
               privacyActive: privacyActive,
+              autoVirtualDisplay: _autoVirtualDisplay,
+              onToggleAutoVirtualDisplay: (next) async {
+                setState(() => _autoVirtualDisplay = next);
+                await bind.sessionPeerOption(
+                  sessionId: ffi.sessionId,
+                  name: kOptionAutoVirtualDisplay,
+                  value: next ? 'Y' : 'N',
+                );
+                showToast(next
+                    ? '已开启连接自动创建虚拟屏（断开自动清理）'
+                    : '已关闭连接自动创建虚拟屏（改为手动控制）');
+              },
               onAddVirtualDisplay: () {
-                if (pi.isRustDeskIdd) {
+                if (pi.isSlotBasedVirtualDisplay) {
                   final nextSlot = nextAvailableVirtualDisplaySlot(
                     rustDeskSlots,
                     maxCount: kMaxVirtualDisplayCount,
