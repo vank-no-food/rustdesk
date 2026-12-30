@@ -146,6 +146,8 @@ const String kOptionPrivacyModeImageFit = "privacy-mode-image-fit";
 const String kOptionAutoPrivacyModeOnConnect = "auto-privacy-mode-on-connect";
 const String kOptionAutoVirtualDisplay = "auto-virtual-display";
 const String kOptionPrivacyModeMuteAudio = "privacy-mode-mute-audio";
+const String kOptionPrivacyModeDisconnectOnLocalExit =
+    "privacy-mode-disconnect-on-local-exit";
 const String kPrivacyModeImageFitCover = "cover";
 const String kPrivacyModeImageFitContain = "contain";
 const String kOptionEnablePermChangeInAcceptWindow =

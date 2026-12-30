@@ -11,7 +11,10 @@ use hbb_common::{anyhow::anyhow, bail, lazy_static, tokio::sync::oneshot, Result
 use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 pub mod audio_mute;
@@ -426,6 +429,134 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
                 err
             );
         }
+    }
+}
+
+pub fn should_disconnect_on_local_exit() -> bool {
+    hbb_common::config::Config::get_option(
+        base::config::keys::OPTION_PRIVACY_MODE_DISCONNECT_ON_LOCAL_EXIT,
+    ) != "N"
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn close_all_remote_connections() -> usize {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    let mut closed = 0;
+    for connection in AUTHED_CONNS.lock().unwrap().iter() {
+        if connection.conn_type != AuthConnType::Remote {
+            continue;
+        }
+        match connection.sender.send(crate::ipc::Data::Close) {
+            Ok(()) => closed += 1,
+            Err(err) => {
+                hbb_common::log::debug!(
+                    "Failed to close remote connection {}: {}",
+                    connection.conn_id,
+                    err
+                );
+            }
+        }
+    }
+    closed
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn close_all_authed_connections() -> usize {
+    use crate::server::AUTHED_CONNS;
+
+    let mut closed = 0;
+    for connection in AUTHED_CONNS.lock().unwrap().iter() {
+        match connection.sender.send(crate::ipc::Data::Close) {
+            Ok(()) => closed += 1,
+            Err(err) => {
+                hbb_common::log::debug!(
+                    "Failed to close incoming connection {}: {}",
+                    connection.conn_id,
+                    err
+                );
+            }
+        }
+    }
+    closed
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn notify_privacy_mode_off_to_peer(
+    owner_id: i32,
+    state: PrivacyModeState,
+    impl_key: String,
+) -> bool {
+    if owner_id == INVALID_PRIVACY_MODE_CONN_ID {
+        return false;
+    }
+    let connections = crate::server::AUTHED_CONNS.lock().unwrap();
+    let Some(conn) = connections.iter().find(|c| c.conn_id == owner_id) else {
+        return false;
+    };
+    conn.sender
+        .send(crate::ipc::Data::PrivacyModeState((
+            owner_id, state, impl_key,
+        )))
+        .is_ok()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn handle_local_exit_hotkey(force_disconnect: bool) {
+    static LOCAL_EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+    if LOCAL_EXIT_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawn_res = std::thread::Builder::new()
+        .name("privacy-local-exit".to_owned())
+        .spawn(move || {
+            struct ResetGuard;
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    LOCAL_EXIT_IN_PROGRESS.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetGuard;
+
+            let owner_id = get_privacy_mode_conn_id().unwrap_or(INVALID_PRIVACY_MODE_CONN_ID);
+            let impl_key = get_cur_impl_key().unwrap_or_default();
+
+            if let Some(Err(e)) = turn_off_privacy(
+                INVALID_PRIVACY_MODE_CONN_ID,
+                Some(PrivacyModeState::OffByPeer),
+            ) {
+                hbb_common::log::error!("Failed to turn off privacy mode locally: {}", e);
+            }
+
+            let disconnect = force_disconnect || should_disconnect_on_local_exit();
+            if disconnect {
+                let closed = close_all_remote_connections();
+                hbb_common::log::info!(
+                    "Local privacy exit disconnected {} remote connection(s) (force={})",
+                    closed,
+                    force_disconnect
+                );
+            } else {
+                #[cfg(not(windows))]
+                {
+                    notify_privacy_mode_off_to_peer(
+                        owner_id,
+                        PrivacyModeState::OffByPeer,
+                        impl_key,
+                    );
+                }
+                #[cfg(windows)]
+                {
+                    let _ = (owner_id, impl_key);
+                }
+            }
+        });
+    if let Err(e) = spawn_res {
+        LOCAL_EXIT_IN_PROGRESS.store(false, Ordering::Release);
+        hbb_common::log::error!("Failed to spawn privacy-local-exit thread: {}", e);
     }
 }
 

@@ -602,6 +602,8 @@ extern "C" void MacPrivacyRestoreOutput() {
 // Must be called while holding g_privacyModeMutex
 static bool TurnOffPrivacyModeInternal();
 
+extern "C" void rust_macos_on_local_privacy_exit(bool force_disconnect);
+
 static bool g_privacyUsingImageOverlay = false;
 static bool g_privacyCustomFitCover = true;
 static NSImage *g_privacyCustomImage = nil;
@@ -984,19 +986,19 @@ CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     if (userData == ENIGO_INPUT_EXTRA_VALUE) {
         return event;
     }
-    // Local Ctrl + P exits privacy mode (matches Windows win_input.rs).
+    // Local Ctrl + P exits privacy mode (and disconnects remote if enabled);
+    // Ctrl + Shift + P always exits privacy mode and disconnects remote sessions.
     if (type == kCGEventKeyDown &&
         CGEventGetIntegerValueField(event, kCGEventSourceStateID) == kCGEventSourceStateHIDSystemState) {
         CGEventFlags flags = CGEventGetFlags(event);
         int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if ((flags & kCGEventFlagMaskControl) && keycode == 35 /* kVK_ANSI_P */) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                std::lock_guard<std::mutex> lock(g_privacyModeMutex);
-                if (g_privacyModeActive) {
-                    NSLog(@"MacSetPrivacyMode: Local Ctrl+P pressed, exiting privacy mode");
-                    TurnOffPrivacyModeInternal();
-                }
-            });
+            if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 0) {
+                bool forceDisconnect = (flags & kCGEventFlagMaskShift) != 0;
+                NSLog(@"MacSetPrivacyMode: Local Ctrl+%sP pressed, triggering Rust privacy exit",
+                      forceDisconnect ? "Shift+" : "");
+                rust_macos_on_local_privacy_exit(forceDisconnect);
+            }
             return NULL;
         }
     }
@@ -1293,22 +1295,17 @@ extern "C" bool MacSetPrivacyMode(bool on) {
     return MacSetPrivacyModeWithImage(on, NULL, NULL);
 }
 
-// Controlled-side indicator overlay (red screen border + top status pill).
+extern "C" void rust_controlled_indicator_disconnect_all(void);
+
+// Controlled-side indicator overlay (red screen border + interactive top status pill with Disconnect button).
 static NSMutableArray<NSWindow *> *g_controlledIndicatorWindows = nil;
 static NSString *g_controlledIndicatorLabel = nil;
 static id g_controlledIndicatorObserver = nil;
 
-@interface RustDeskControlledIndicatorView : NSView
-@property (nonatomic, copy) NSString *labelText;
-@property (nonatomic, assign) CGFloat topInset;
+@interface RustDeskControlledBorderView : NSView
 @end
 
-@implementation RustDeskControlledIndicatorView
-- (void)dealloc {
-    [_labelText release];
-    [super dealloc];
-}
-
+@implementation RustDeskControlledBorderView
 - (BOOL)isOpaque {
     return NO;
 }
@@ -1325,30 +1322,195 @@ static id g_controlledIndicatorObserver = nil;
     NSRectFill(NSMakeRect(0, 0, bounds.size.width, border));
     NSRectFill(NSMakeRect(0, border, border, fmax(0.0, bounds.size.height - 2 * border)));
     NSRectFill(NSMakeRect(bounds.size.width - border, border, border, fmax(0.0, bounds.size.height - 2 * border)));
+}
+@end
 
-    NSString *text = self.labelText.length > 0 ? self.labelText : @"正在被远程控制";
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0],
-        NSForegroundColorAttributeName: [NSColor whiteColor]
-    };
-    NSSize textSize = [text sizeWithAttributes:attrs];
-    CGFloat pillH = 30.0;
-    CGFloat pillW = fmin(bounds.size.width - 40.0, fmax(180.0, textSize.width + 44.0));
-    CGFloat pillX = (bounds.size.width - pillW) * 0.5;
-    CGFloat pillY = bounds.size.height - fmax(self.topInset, border) - pillH - 6.0;
-    NSRect pillRect = NSMakeRect(pillX, pillY, pillW, pillH);
+@interface RustDeskControlledPillPanel : NSPanel
+@end
 
-    NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:15.0 yRadius:15.0];
+@implementation RustDeskControlledPillPanel
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+@end
+
+@interface RustDeskControlledPillView : NSView {
+    NSTrackingArea *_trackingArea;
+    BOOL _buttonHovered;
+    BOOL _buttonPressed;
+}
+@property (nonatomic, copy) NSString *labelText;
+@end
+
+@implementation RustDeskControlledPillView
+- (void)dealloc {
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        [_trackingArea release];
+        _trackingArea = nil;
+    }
+    [_labelText release];
+    [super dealloc];
+}
+
+- (BOOL)isOpaque {
+    return NO;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (NSRect)disconnectButtonRect {
+    NSRect bounds = self.bounds;
+    CGFloat btnW = 54.0;
+    CGFloat btnH = 22.0;
+    CGFloat btnX = fmax(0.0, bounds.size.width - btnW - 6.0);
+    CGFloat btnY = (bounds.size.height - btnH) * 0.5;
+    return NSMakeRect(btnX, btnY, btnW, btnH);
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        [_trackingArea release];
+        _trackingArea = nil;
+    }
+    NSTrackingAreaOptions opts =
+        NSTrackingMouseEnteredAndExited |
+        NSTrackingMouseMoved |
+        NSTrackingActiveAlways |
+        NSTrackingInVisibleRect;
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                 options:opts
+                                                   owner:self
+                                                userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)updateHoverForEvent:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    BOOL hovered = NSPointInRect(pt, [self disconnectButtonRect]);
+    if (hovered != _buttonHovered) {
+        _buttonHovered = hovered;
+        if (hovered) {
+            [[NSCursor pointingHandCursor] set];
+        } else {
+            [[NSCursor arrowCursor] set];
+        }
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    [self updateHoverForEvent:event];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    [self updateHoverForEvent:event];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    if (_buttonHovered || _buttonPressed) {
+        _buttonHovered = NO;
+        _buttonPressed = NO;
+        [[NSCursor arrowCursor] set];
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (NSPointInRect(pt, [self disconnectButtonRect])) {
+        _buttonPressed = YES;
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (_buttonPressed) {
+        [self updateHoverForEvent:event];
+    }
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    BOOL trigger = _buttonPressed && NSPointInRect(pt, [self disconnectButtonRect]);
+    _buttonPressed = NO;
+    [self setNeedsDisplay:YES];
+    if (trigger) {
+        NSLog(@"MacSetControlledIndicator: Disconnect button clicked");
+        rust_controlled_indicator_disconnect_all();
+    }
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [[NSColor clearColor] setFill];
+    NSRectFill(self.bounds);
+
+    NSRect bounds = self.bounds;
+    CGFloat radius = bounds.size.height * 0.5;
+    NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:radius yRadius:radius];
     [[NSColor colorWithRed:0.83 green:0.18 blue:0.18 alpha:0.95] setFill];
     [pillPath fill];
 
     // Leading white dot
-    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(pillX + 14.0, pillY + (pillH - 8.0) * 0.5, 8.0, 8.0)];
+    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(13.0, (bounds.size.height - 8.0) * 0.5, 8.0, 8.0)];
     [[NSColor whiteColor] setFill];
     [dot fill];
 
-    NSRect textRect = NSMakeRect(pillX + 28.0, pillY + (pillH - textSize.height) * 0.5, pillW - 38.0, textSize.height);
+    NSRect btnRect = [self disconnectButtonRect];
+
+    NSString *text = self.labelText.length > 0 ? self.labelText : @"正在被远程控制";
+    NSMutableParagraphStyle *para = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    para.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSParagraphStyleAttributeName: para
+    };
+    NSSize textSize = [text sizeWithAttributes:attrs];
+    CGFloat textX = 27.0;
+    CGFloat textW = fmax(0.0, btnRect.origin.x - textX - 10.0);
+    NSRect textRect = NSMakeRect(textX, (bounds.size.height - textSize.height) * 0.5, textW, textSize.height);
     [text drawInRect:textRect withAttributes:attrs];
+
+    // Disconnect pill button
+    NSBezierPath *btnPath = [NSBezierPath bezierPathWithRoundedRect:btnRect
+                                                            xRadius:(btnRect.size.height * 0.5)
+                                                            yRadius:(btnRect.size.height * 0.5)];
+    if (_buttonPressed) {
+        [[NSColor colorWithRed:1.0 green:0.84 blue:0.84 alpha:0.98] setFill];
+    } else if (_buttonHovered) {
+        [[NSColor whiteColor] setFill];
+    } else {
+        [[NSColor colorWithWhite:1.0 alpha:0.92] setFill];
+    }
+    [btnPath fill];
+
+    NSString *btnText = @"断开";
+    NSDictionary *btnAttrs = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:12.0],
+        NSForegroundColorAttributeName: _buttonHovered
+            ? [NSColor colorWithRed:0.72 green:0.11 blue:0.11 alpha:1.0]
+            : [NSColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:1.0]
+    };
+    NSSize btnTextSize = [btnText sizeWithAttributes:btnAttrs];
+    NSRect btnTextRect = NSMakeRect(
+        btnRect.origin.x + (btnRect.size.width - btnTextSize.width) * 0.5,
+        btnRect.origin.y + (btnRect.size.height - btnTextSize.height) * 0.5,
+        btnTextSize.width,
+        btnTextSize.height
+    );
+    [btnText drawInRect:btnTextRect withAttributes:btnAttrs];
 }
 @end
 
@@ -1367,35 +1529,75 @@ static void RebuildControlledIndicatorOnMainThread() {
     if (!g_controlledIndicatorWindows) {
         g_controlledIndicatorWindows = [[NSMutableArray alloc] init];
     }
+    NSDictionary *labelAttrs = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0]
+    };
+    NSSize textSize = [g_controlledIndicatorLabel sizeWithAttributes:labelAttrs];
     for (NSScreen *screen in [NSScreen screens]) {
         NSRect frame = screen.frame;
         NSRect visible = screen.visibleFrame;
         CGFloat topInset = fmax(0.0, NSMaxY(frame) - NSMaxY(visible));
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
-                                                    styleMask:NSWindowStyleMaskBorderless
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
-        [win setReleasedWhenClosed:NO];
-        [win setTitle:kRustDeskLocalOnlyOverlayTitle];
-        [win setLevel:(NSStatusWindowLevel + 1)];
-        [win setOpaque:NO];
-        [win setBackgroundColor:[NSColor clearColor]];
-        [win setHasShadow:NO];
-        [win setIgnoresMouseEvents:YES];
-        [win setSharingType:NSWindowSharingNone];
-        [win setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                    NSWindowCollectionBehaviorStationary)];
-        RustDeskControlledIndicatorView *view =
-            [[RustDeskControlledIndicatorView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
-        view.labelText = g_controlledIndicatorLabel;
-        view.topInset = topInset;
-        [win setContentView:view];
-        [view release];
-        [win setFrame:frame display:YES];
-        [win orderFrontRegardless];
-        [g_controlledIndicatorWindows addObject:win];
-        [win release];
+
+        // 1. Fullscreen click-through red border window
+        NSWindow *borderWin = [[NSWindow alloc] initWithContentRect:frame
+                                                          styleMask:NSWindowStyleMaskBorderless
+                                                            backing:NSBackingStoreBuffered
+                                                              defer:NO];
+        [borderWin setReleasedWhenClosed:NO];
+        [borderWin setTitle:kRustDeskLocalOnlyOverlayTitle];
+        [borderWin setLevel:(NSStatusWindowLevel + 1)];
+        [borderWin setOpaque:NO];
+        [borderWin setBackgroundColor:[NSColor clearColor]];
+        [borderWin setHasShadow:NO];
+        [borderWin setIgnoresMouseEvents:YES];
+        [borderWin setSharingType:NSWindowSharingNone];
+        [borderWin setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                          NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                          NSWindowCollectionBehaviorStationary)];
+        RustDeskControlledBorderView *borderView =
+            [[RustDeskControlledBorderView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+        [borderWin setContentView:borderView];
+        [borderView release];
+        [borderWin setFrame:frame display:YES];
+        [borderWin orderFrontRegardless];
+        [g_controlledIndicatorWindows addObject:borderWin];
+        [borderWin release];
+
+        // 2. Interactive non-activating top status pill panel with clickable Disconnect button
+        CGFloat pillH = 32.0;
+        CGFloat pillW = fmin(frame.size.width - 40.0, fmax(240.0, textSize.width + 108.0));
+        CGFloat pillX = frame.origin.x + (frame.size.width - pillW) * 0.5;
+        CGFloat pillY = frame.origin.y + frame.size.height - fmax(topInset, 6.0) - pillH - 6.0;
+        NSRect pillFrame = NSMakeRect(pillX, pillY, pillW, pillH);
+
+        RustDeskControlledPillPanel *pillWin =
+            [[RustDeskControlledPillPanel alloc] initWithContentRect:pillFrame
+                                                           styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                                             backing:NSBackingStoreBuffered
+                                                               defer:NO];
+        [pillWin setReleasedWhenClosed:NO];
+        [pillWin setTitle:kRustDeskLocalOnlyOverlayTitle];
+        [pillWin setLevel:(NSStatusWindowLevel + 2)];
+        [pillWin setOpaque:NO];
+        [pillWin setBackgroundColor:[NSColor clearColor]];
+        [pillWin setHasShadow:YES];
+        [pillWin setIgnoresMouseEvents:NO];
+        [pillWin setAcceptsMouseMovedEvents:YES];
+        [pillWin setFloatingPanel:YES];
+        [pillWin setHidesOnDeactivate:NO];
+        [pillWin setSharingType:NSWindowSharingNone];
+        [pillWin setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                        NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                        NSWindowCollectionBehaviorStationary)];
+        RustDeskControlledPillView *pillView =
+            [[RustDeskControlledPillView alloc] initWithFrame:NSMakeRect(0, 0, pillW, pillH)];
+        pillView.labelText = g_controlledIndicatorLabel;
+        [pillWin setContentView:pillView];
+        [pillView release];
+        [pillWin setFrame:pillFrame display:YES];
+        [pillWin orderFrontRegardless];
+        [g_controlledIndicatorWindows addObject:pillWin];
+        [pillWin release];
     }
     PostLocalOverlayChangedNotification();
 }

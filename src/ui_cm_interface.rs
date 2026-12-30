@@ -401,6 +401,28 @@ pub fn close(id: i32) {
     };
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn close_all_controlled() -> usize {
+    let senders: Vec<_> = CLIENTS
+        .read()
+        .unwrap()
+        .values()
+        .filter(|c| {
+            c.authorized
+                && !c.disconnected
+                && !c.is_file_transfer
+                && !c.is_terminal
+                && c.port_forward.is_empty()
+        })
+        .map(|c| c.tx.clone())
+        .collect();
+    let count = senders.len();
+    for tx in senders {
+        allow_err!(tx.send(Data::Close));
+    }
+    count
+}
+
 /// Like `close`, but says the CM's WINDOW closed rather than a person disconnecting this peer.
 /// See `ipc::Data::CmWindowClosed`.
 #[cfg(target_os = "linux")]

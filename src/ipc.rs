@@ -440,8 +440,10 @@ pub enum Data {
     #[cfg(windows)]
     SyncWinCpuUsage(Option<f64>),
     FileTransferLog((String, String)),
-    #[cfg(windows)]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     ControlledSessionCount(usize),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    CloseAllRemoteConnections,
     CmErr(String),
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
@@ -1265,7 +1267,7 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .await
             );
         }
-        #[cfg(windows)]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::ControlledSessionCount(_) => {
             allow_err!(
                 stream
@@ -1273,6 +1275,18 @@ async fn handle(data: Data, stream: &mut Connection) {
                         crate::Connection::alive_conns().len()
                     ))
                     .await
+            );
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::CloseAllRemoteConnections => {
+            let _ = crate::privacy_mode::turn_off_privacy(
+                crate::privacy_mode::INVALID_PRIVACY_MODE_CONN_ID,
+                Some(PrivacyModeState::OffByPeer),
+            );
+            let closed = crate::privacy_mode::close_all_authed_connections();
+            log::info!(
+                "IPC CloseAllRemoteConnections closed {} incoming session(s)",
+                closed
             );
         }
         #[cfg(target_os = "macos")]

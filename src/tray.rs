@@ -1,12 +1,8 @@
 use crate::client::translate;
-#[cfg(windows)]
 use crate::ipc::Data;
-#[cfg(windows)]
-use hbb_common::tokio;
-use hbb_common::{allow_err, log};
 use base::config::keys;
+use hbb_common::{allow_err, log, tokio};
 use std::sync::{Arc, Mutex};
-#[cfg(windows)]
 use std::time::Duration;
 
 pub fn start_tray() {
@@ -74,11 +70,22 @@ fn make_tray() -> hbb_common::ResultType<()> {
     } else {
         None
     };
+    let disconnect_label = |count: usize| {
+        let base = translate("Disconnect".to_owned());
+        if count > 0 {
+            format!("{base} ({count})")
+        } else {
+            base
+        }
+    };
+    let disconnect_i = MenuItem::new(disconnect_label(0), false, None);
     let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
     if let Some(quit_i) = &quit_i {
-        tray_menu.append_items(&[&open_i, quit_i]).ok();
+        tray_menu
+            .append_items(&[&open_i, &disconnect_i, quit_i])
+            .ok();
     } else {
-        tray_menu.append_items(&[&open_i]).ok();
+        tray_menu.append_items(&[&open_i, &disconnect_i]).ok();
     }
     let tooltip = |count: usize| {
         if count == 0 {
@@ -100,7 +107,6 @@ fn make_tray() -> hbb_common::ResultType<()> {
 
     let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayEvent::receiver();
-    #[cfg(windows)]
     let (ipc_sender, ipc_receiver) = std::sync::mpsc::channel::<Data>();
 
     let open_func = move || {
@@ -129,7 +135,6 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
     };
 
-    #[cfg(windows)]
     std::thread::spawn(move || {
         start_query_session_count(ipc_sender.clone());
     });
@@ -220,9 +225,19 @@ fn make_tray() -> hbb_common::ResultType<()> {
                         .unwrap()
                         .as_mut()
                         .map(|t| t.set_visible(true));
+                } else if event.id == disconnect_i.id() {
+                    disconnect_i.set_enabled(false);
+                    std::thread::spawn(|| {
+                        send_close_all_remote_connections();
+                    });
                 } else if event.id == open_i.id() {
                     open_func();
                 }
+            } else if event.id == disconnect_i.id() {
+                disconnect_i.set_enabled(false);
+                std::thread::spawn(|| {
+                    send_close_all_remote_connections();
+                });
             } else if event.id == open_i.id() {
                 open_func();
             }
@@ -250,10 +265,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
             }
         }
 
-        #[cfg(windows)]
         if let Ok(data) = ipc_receiver.try_recv() {
             match data {
                 Data::ControlledSessionCount(count) => {
+                    disconnect_i.set_text(disconnect_label(count));
+                    disconnect_i.set_enabled(count > 0);
                     _tray_icon
                         .lock()
                         .unwrap()
@@ -266,7 +282,13 @@ fn make_tray() -> hbb_common::ResultType<()> {
     });
 }
 
-#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+async fn send_close_all_remote_connections() {
+    if let Ok(mut c) = crate::ipc::connect(1000, "").await {
+        let _ = c.send(&Data::CloseAllRemoteConnections).await;
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
     let mut last_count = 0;

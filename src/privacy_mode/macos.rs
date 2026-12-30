@@ -106,3 +106,8 @@ pub fn turn_off_before_lock(conn_id: i32) {
         }
     }
 }
+
+#[no_mangle]
+pub extern "C" fn rust_macos_on_local_privacy_exit(force_disconnect: bool) {
+    super::handle_local_exit_hotkey(force_disconnect);
+}

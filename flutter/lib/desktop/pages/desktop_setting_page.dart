@@ -2481,6 +2481,9 @@ class _DisplayState extends State<_Display> {
         bind.mainGetOptionSync(key: kOptionAutoPrivacyModeOnConnect) == 'Y';
     final muteAudioOnPrivacy =
         bind.mainGetOptionSync(key: kOptionPrivacyModeMuteAudio) != 'N';
+    final disconnectOnLocalExit = bind.mainGetOptionSync(
+            key: kOptionPrivacyModeDisconnectOnLocalExit) !=
+        'N';
     final hasValidFile = imagePath.isNotEmpty && File(imagePath).existsSync();
 
     Future<void> pickImage() async {
@@ -2530,6 +2533,14 @@ class _DisplayState extends State<_Display> {
       if (mounted) setState(() {});
     }
 
+    Future<void> toggleDisconnectOnLocalExit(bool enabled) async {
+      await bind.mainSetOption(
+        key: kOptionPrivacyModeDisconnectOnLocalExit,
+        value: enabled ? '' : 'N',
+      );
+      if (mounted) setState(() {});
+    }
+
     return _Card(
       title: '隐私屏保（被控端自定义显示）',
       children: [
@@ -2557,6 +2568,20 @@ class _DisplayState extends State<_Display> {
               ).marginOnly(right: 5),
               const Expanded(
                 child: Text('隐私模式自动静音被控端扬声器（退出或断开自动恢复）'),
+              ),
+            ],
+          ),
+        ),
+        GestureDetector(
+          onTap: () => toggleDisconnectOnLocalExit(!disconnectOnLocalExit),
+          child: Row(
+            children: [
+              Checkbox(
+                value: disconnectOnLocalExit,
+                onChanged: (v) => toggleDisconnectOnLocalExit(v ?? false),
+              ).marginOnly(right: 5),
+              const Expanded(
+                child: Text('本机按 Ctrl+P 退出隐私屏时同时断开远程连接（Ctrl+Shift+P 始终退出并断开）'),
               ),
             ],
           ),

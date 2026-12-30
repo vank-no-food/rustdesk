@@ -54,6 +54,8 @@ pub const OPTION_PRIVACY_MODE_CUSTOM_IMAGE: &str = "privacy-mode-custom-image";
 pub const OPTION_PRIVACY_MODE_IMAGE_FIT: &str = "privacy-mode-image-fit";
 pub const OPTION_AUTO_PRIVACY_MODE_ON_CONNECT: &str = "auto-privacy-mode-on-connect";
 pub const OPTION_PRIVACY_MODE_MUTE_AUDIO: &str = "privacy-mode-mute-audio";
+pub const OPTION_PRIVACY_MODE_DISCONNECT_ON_LOCAL_EXIT: &str =
+    "privacy-mode-disconnect-on-local-exit";
 pub const OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW: &str = "enable-perm-change-in-accept-window";
 pub const OPTION_HIDE_ELEVATE_BUTTON_IN_ACCEPT_WINDOW: &str =
     "hide-elevate-button-in-accept-window";
@@ -321,6 +323,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_PRIVACY_MODE_IMAGE_FIT,
     OPTION_AUTO_PRIVACY_MODE_ON_CONNECT,
     OPTION_PRIVACY_MODE_MUTE_AUDIO,
+    OPTION_PRIVACY_MODE_DISCONNECT_ON_LOCAL_EXIT,
     OPTION_ALLOW_SCOPE_VIOLATION_CLOSE,
     OPTION_ALLOW_SCOPE_VIOLATION_ALARM,
     OPTION_ALLOW_REMOTE_CONFIG_MODIFICATION,

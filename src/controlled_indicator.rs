@@ -68,6 +68,21 @@ pub fn sync_controlled_clients(clients: &[(i32, String, String)]) {
     apply_platform_indicator(next_label);
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn trigger_disconnect_all() {
+    let closed = crate::ui_cm_interface::close_all_controlled();
+    hbb_common::log::info!(
+        "Controlled indicator disconnect clicked: closing {} remote session(s)",
+        closed
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn rust_controlled_indicator_disconnect_all() {
+    trigger_disconnect_all();
+}
+
 #[cfg(target_os = "macos")]
 fn apply_platform_indicator(label: Option<String>) {
     use std::ffi::CString;
@@ -108,7 +123,7 @@ mod win_impl {
     use winapi::{
         shared::{
             minwindef::{BOOL, DWORD, FALSE, HINSTANCE, LPARAM, LRESULT, TRUE, UINT, WPARAM},
-            windef::{COLORREF, HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR, HWND, RECT},
+            windef::{COLORREF, HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR, HWND, POINT, RECT},
         },
         um::{
             libloaderapi::GetModuleHandleW,
@@ -121,8 +136,10 @@ mod win_impl {
     const WM_UPDATE_INDICATOR: UINT = WM_APP + 21;
     const TIMER_KEEP_TOPMOST: usize = 1;
     const BORDER_THICKNESS: i32 = 6;
-    const BANNER_WIDTH: i32 = 420;
+    const BANNER_WIDTH: i32 = 480;
     const BANNER_HEIGHT: i32 = 34;
+    const DISCONNECT_BTN_WIDTH: i32 = 66;
+    const DISCONNECT_BTN_MARGIN: i32 = 4;
     const TRANSPARENT_BK: i32 = 1;
     const FW_SEMIBOLD_W: i32 = 600;
     const DEFAULT_CHARSET_W: DWORD = 1;
@@ -239,6 +256,19 @@ mod win_impl {
         }
     }
 
+    fn disconnect_button_rect(rc: &RECT) -> RECT {
+        RECT {
+            left: (rc.right - DISCONNECT_BTN_WIDTH - DISCONNECT_BTN_MARGIN).max(rc.left),
+            top: rc.top + DISCONNECT_BTN_MARGIN,
+            right: (rc.right - DISCONNECT_BTN_MARGIN).max(rc.left),
+            bottom: (rc.bottom - DISCONNECT_BTN_MARGIN).max(rc.top),
+        }
+    }
+
+    fn point_in_rect(pt: &POINT, rc: &RECT) -> bool {
+        pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+    }
+
     unsafe fn create_strip(
         hinst: HINSTANCE,
         class_name: &[u16],
@@ -247,12 +277,12 @@ mod win_impl {
         w: i32,
         h: i32,
         alpha: u8,
+        click_through: bool,
     ) -> Option<HWND> {
-        let ex_style = WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_NOACTIVATE;
+        let mut ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        if click_through {
+            ex_style |= WS_EX_TRANSPARENT;
+        }
         let hwnd = CreateWindowExW(
             ex_style,
             class_name.as_ptr(),
@@ -300,14 +330,16 @@ mod win_impl {
                 (rc.left, rc.top + t, t, (h - 2 * t).max(1)),
                 (rc.right - t, rc.top + t, t, (h - 2 * t).max(1)),
             ] {
-                if let Some(hwnd) = create_strip(hinst, border_class, x, y, sw, sh, 232) {
+                if let Some(hwnd) = create_strip(hinst, border_class, x, y, sw, sh, 232, true) {
                     windows.push(hwnd);
                 }
             }
-            let bw = BANNER_WIDTH.min(w - 2 * t).max(180);
+            let bw = BANNER_WIDTH.min(w - 2 * t).max(220);
             let bx = rc.left + (w - bw) / 2;
             let by = rc.top + t;
-            if let Some(hwnd) = create_strip(hinst, banner_class, bx, by, bw, BANNER_HEIGHT, 242) {
+            if let Some(hwnd) =
+                create_strip(hinst, banner_class, bx, by, bw, BANNER_HEIGHT, 245, false)
+            {
                 InvalidateRect(hwnd, null(), TRUE);
                 windows.push(hwnd);
             }
@@ -391,15 +423,30 @@ mod win_impl {
                 };
                 SetBkMode(hdc, TRANSPARENT_BK);
                 SetTextColor(hdc, rgb(255, 255, 255));
+                let btn_rc = disconnect_button_rect(&rc);
                 let mut text_rc = rc;
-                text_rc.left += 10;
-                text_rc.right -= 10;
+                text_rc.left += 12;
+                text_rc.right = (btn_rc.left - 8).max(text_rc.left);
                 DrawTextW(
                     hdc,
                     wide.as_ptr(),
                     (wide.len().saturating_sub(1)) as i32,
                     &mut text_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                let btn_brush = CreateSolidBrush(rgb(255, 255, 255));
+                FillRect(hdc, &btn_rc, btn_brush);
+                DeleteObject(btn_brush as _);
+                SetTextColor(hdc, rgb(198, 40, 40));
+                let btn_label = to_wide("断开");
+                let mut btn_text_rc = btn_rc;
+                DrawTextW(
+                    hdc,
+                    btn_label.as_ptr(),
+                    (btn_label.len().saturating_sub(1)) as i32,
+                    &mut btn_text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
                 if !old_font.is_null() {
                     SelectObject(hdc, old_font);
@@ -414,7 +461,39 @@ mod win_impl {
                 PostThreadMessageW(GetCurrentThreadId(), WM_UPDATE_INDICATOR, 0, 0);
                 0
             }
-            WM_NCHITTEST => HTTRANSPARENT,
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: (lparam as u32 & 0xFFFF) as i16 as i32,
+                    y: ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if point_in_rect(&pt, &disconnect_button_rect(&rc)) {
+                    HTCLIENT
+                } else {
+                    HTTRANSPARENT
+                }
+            }
+            WM_SETCURSOR => {
+                if (lparam as u32 & 0xFFFF) as LRESULT == HTCLIENT {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONUP => {
+                let pt = POINT {
+                    x: (lparam as u32 & 0xFFFF) as i16 as i32,
+                    y: ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if point_in_rect(&pt, &disconnect_button_rect(&rc)) {
+                    super::trigger_disconnect_all();
+                }
+                0
+            }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
