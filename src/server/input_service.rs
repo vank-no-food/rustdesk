@@ -1013,6 +1013,8 @@ pub fn release_device_modifiers() {
             en.key_up(modifier);
         }
     }
+    #[cfg(target_os = "macos")]
+    clear_stuck_macos_fn_flags(true);
 }
 
 #[inline]
@@ -1042,6 +1044,11 @@ pub(crate) fn fix_key_down_timeout(force: bool) {
     crate::portable_service::client::release_keys(force);
     let key_down = KEYS_DOWN.lock().unwrap();
     if key_down.is_empty() {
+        drop(key_down);
+        #[cfg(target_os = "macos")]
+        if force {
+            QUEUE.exec_async(|| clear_stuck_macos_fn_flags(true));
+        }
         return;
     }
     let cloned = (*key_down).clone();
@@ -1052,6 +1059,10 @@ pub(crate) fn fix_key_down_timeout(force: bool) {
             record_pressed_key(record_key, false);
             release_record_key(record_key);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if force {
+        QUEUE.exec_async(|| clear_stuck_macos_fn_flags(true));
     }
 }
 
@@ -1634,6 +1645,86 @@ pub fn handle_key(evt: &KeyEvent) {
 }
 
 #[cfg(target_os = "macos")]
+fn is_macos_fn_or_numpad_keycode(code: KeyCode) -> bool {
+    matches!(
+        code,
+        rdev::kVK_Function
+            | rdev::kVK_F1
+            | rdev::kVK_F2
+            | rdev::kVK_F3
+            | rdev::kVK_F4
+            | rdev::kVK_F5
+            | rdev::kVK_F6
+            | rdev::kVK_F7
+            | rdev::kVK_F8
+            | rdev::kVK_F9
+            | rdev::kVK_F10
+            | rdev::kVK_F11
+            | rdev::kVK_F12
+            | rdev::kVK_F13
+            | rdev::kVK_F14
+            | rdev::kVK_F15
+            | rdev::kVK_F16
+            | rdev::kVK_F17
+            | rdev::kVK_F18
+            | rdev::kVK_F19
+            | rdev::kVK_F20
+            | rdev::kVK_Help
+            | rdev::kVK_Home
+            | rdev::kVK_PageUp
+            | rdev::kVK_ForwardDelete
+            | rdev::kVK_End
+            | rdev::kVK_PageDown
+            | rdev::kVK_LeftArrow
+            | rdev::kVK_RightArrow
+            | rdev::kVK_DownArrow
+            | rdev::kVK_UpArrow
+            | rdev::kVK_ANSI_KeypadDecimal
+            | rdev::kVK_ANSI_KeypadMultiply
+            | rdev::kVK_ANSI_KeypadPlus
+            | rdev::kVK_ANSI_KeypadClear
+            | rdev::kVK_ANSI_KeypadDivide
+            | rdev::kVK_ANSI_KeypadEnter
+            | rdev::kVK_ANSI_KeypadMinus
+            | rdev::kVK_ANSI_KeypadEquals
+            | rdev::kVK_ANSI_Keypad0
+            | rdev::kVK_ANSI_Keypad1
+            | rdev::kVK_ANSI_Keypad2
+            | rdev::kVK_ANSI_Keypad3
+            | rdev::kVK_ANSI_Keypad4
+            | rdev::kVK_ANSI_Keypad5
+            | rdev::kVK_ANSI_Keypad6
+            | rdev::kVK_ANSI_Keypad7
+            | rdev::kVK_ANSI_Keypad8
+            | rdev::kVK_ANSI_Keypad9
+            | 129
+            | 130
+            | 131
+            | 144
+            | 145
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_any_remote_fn_or_numpad_key_held() -> bool {
+    let key_down = KEYS_DOWN.lock().unwrap();
+    key_down.keys().any(|k| match k {
+        KeysDown::RdevKey(RawKey::MacVirtualKeycode(c)) => is_macos_fn_or_numpad_keycode(*c),
+        _ => false,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn clear_stuck_macos_fn_flags(force_release_fn_key: bool) {
+    extern "C" {
+        fn MacClearStuckFnAndNumericPadFlags(force_release_fn_key: bool);
+    }
+    unsafe {
+        MacClearStuckFnAndNumericPadFlags(force_release_fn_key);
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[inline]
 fn reset_input() {
     unsafe {
@@ -1648,6 +1739,7 @@ fn reset_input() {
             input.capslock_down = capslock_down;
         }
     }
+    clear_stuck_macos_fn_flags(true);
 }
 
 #[cfg(target_os = "macos")]
@@ -1669,12 +1761,22 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     // map mode(1): Send keycode according to the peer platform.
     record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
 
+    #[cfg(target_os = "macos")]
+    if keydown && !is_macos_fn_or_numpad_keycode(code) && !is_any_remote_fn_or_numpad_key_held() {
+        clear_stuck_macos_fn_flags(false);
+    }
+
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
     } else {
         EventType::KeyRelease(RdevKey::RawKey(rawkey))
     };
     simulate_(&event_type);
+
+    #[cfg(target_os = "macos")]
+    if !keydown && is_macos_fn_or_numpad_keycode(code) && !is_any_remote_fn_or_numpad_key_held() {
+        clear_stuck_macos_fn_flags(false);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2259,7 +2361,11 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             }
             let record_key = ck.value() as u64;
             record_pressed_key(KeysDown::EnigoKey(record_key), down);
-            process_control_key(&mut en, &ck, down)
+            process_control_key(&mut en, &ck, down);
+            #[cfg(target_os = "macos")]
+            if !down && !is_any_remote_fn_or_numpad_key_held() {
+                clear_stuck_macos_fn_flags(false);
+            }
         }
         Some(key_event::Union::Chr(chr)) => {
             // For character input in Legacy mode, we need to release Shift first.
@@ -2268,6 +2374,11 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             // Only Ctrl/Alt/Meta should be kept for hotkeys like Ctrl+C.
             #[cfg(target_os = "linux")]
             release_shift_for_char_input(&mut en);
+
+            #[cfg(target_os = "macos")]
+            if down && !is_any_remote_fn_or_numpad_key_held() {
+                clear_stuck_macos_fn_flags(false);
+            }
 
             let record_key = chr as u64 + KEY_CHAR_START;
             record_pressed_key(KeysDown::EnigoKey(record_key), down);
@@ -2278,9 +2389,20 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             #[cfg(target_os = "linux")]
             release_shift_for_char_input(&mut en);
 
+            #[cfg(target_os = "macos")]
+            if !is_any_remote_fn_or_numpad_key_held() {
+                clear_stuck_macos_fn_flags(false);
+            }
+
             process_unicode(&mut en, chr)
         }
-        Some(key_event::Union::Seq(ref seq)) => process_seq(&mut en, seq),
+        Some(key_event::Union::Seq(ref seq)) => {
+            #[cfg(target_os = "macos")]
+            if !is_any_remote_fn_or_numpad_key_held() {
+                clear_stuck_macos_fn_flags(false);
+            }
+            process_seq(&mut en, seq)
+        }
         _ => {}
     }
 
@@ -2358,7 +2480,12 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
             let mut en = ENIGO.lock().unwrap();
 
             #[cfg(target_os = "macos")]
-            en.key_sequence(seq);
+            {
+                if !is_any_remote_fn_or_numpad_key_held() {
+                    clear_stuck_macos_fn_flags(false);
+                }
+                en.key_sequence(seq);
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 #[cfg(target_os = "windows")]

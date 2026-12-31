@@ -1295,6 +1295,52 @@ extern "C" bool MacSetPrivacyMode(bool on) {
     return MacSetPrivacyModeWithImage(on, NULL, NULL);
 }
 
+// Clear stuck synthetic Fn (kVK_Function = 63) / SecondaryFn / NumericPad flags left in
+// macOS CombinedSessionState (observed on macOS 27 after navigation/function/keypad keys or
+// abrupt disconnects). Preserves standard modifiers (Shift/Ctrl/Option/Command/CapsLock).
+extern "C" void MacClearStuckFnAndNumericPadFlags(bool forceReleaseFnKey) {
+    const CGKeyCode kFnKeyCode = 63; // kVK_Function
+    CGEventFlags combinedFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    CGEventFlags hidFlags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    BOOL fnKeyDown = CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, kFnKeyCode);
+    BOOL hasStickyFn = ((combinedFlags | hidFlags) & kCGEventFlagMaskSecondaryFn) != 0;
+    BOOL hasStickyNumPad = ((combinedFlags | hidFlags) & kCGEventFlagMaskNumericPad) != 0;
+    if (!fnKeyDown && !hasStickyFn && !hasStickyNumPad) {
+        return;
+    }
+    // Never fight a local physical Fn key press unless explicitly resetting on disconnect.
+    if (!forceReleaseFnKey &&
+        CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kFnKeyCode)) {
+        return;
+    }
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (!src) {
+        return;
+    }
+    CGEventFlags cleanFlags =
+        combinedFlags & ~(kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad);
+    if (fnKeyDown) {
+        CGEventRef up = CGEventCreateKeyboardEvent(src, kFnKeyCode, false);
+        if (up) {
+            CGEventSetFlags(up, cleanFlags);
+            CGEventSetIntegerValueField(up, kCGEventSourceUserData, ENIGO_INPUT_EXTRA_VALUE);
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(up);
+        }
+    }
+    CGEventRef fc = CGEventCreate(src);
+    if (fc) {
+        CGEventSetType(fc, kCGEventFlagsChanged);
+        // Avoid passing kFnKeyCode when only NumericPad was stuck so macOS Globe key isn't nudged.
+        CGEventSetIntegerValueField(fc, kCGKeyboardEventKeycode, fnKeyDown ? (int64_t)kFnKeyCode : 0);
+        CGEventSetFlags(fc, cleanFlags);
+        CGEventSetIntegerValueField(fc, kCGEventSourceUserData, ENIGO_INPUT_EXTRA_VALUE);
+        CGEventPost(kCGHIDEventTap, fc);
+        CFRelease(fc);
+    }
+    CFRelease(src);
+}
+
 extern "C" void rust_controlled_indicator_disconnect_all(void);
 
 // Controlled-side indicator overlay (red screen border + click-through top status pill whose
