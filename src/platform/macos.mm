@@ -1297,10 +1297,15 @@ extern "C" bool MacSetPrivacyMode(bool on) {
 
 extern "C" void rust_controlled_indicator_disconnect_all(void);
 
-// Controlled-side indicator overlay (red screen border + interactive top status pill with Disconnect button).
+// Controlled-side indicator overlay (red screen border + click-through top status pill whose
+// Disconnect button responds ONLY to local physical HID clicks via a lightweight CGEventTap).
 static NSMutableArray<NSWindow *> *g_controlledIndicatorWindows = nil;
+static NSMutableArray<NSWindow *> *g_controlledIndicatorPillWindows = nil;
+static NSWindow *g_pressedControlledPillWin = nil;
 static NSString *g_controlledIndicatorLabel = nil;
 static id g_controlledIndicatorObserver = nil;
+static CFMachPortRef g_controlledIndicatorEventTap = NULL;
+static CFRunLoopSourceRef g_controlledIndicatorRunLoopSource = NULL;
 
 @interface RustDeskControlledBorderView : NSView
 @end
@@ -1338,32 +1343,21 @@ static id g_controlledIndicatorObserver = nil;
 }
 @end
 
-@interface RustDeskControlledPillView : NSView {
-    NSTrackingArea *_trackingArea;
-    BOOL _buttonHovered;
-    BOOL _buttonPressed;
-}
+@interface RustDeskControlledPillView : NSView
 @property (nonatomic, copy) NSString *labelText;
+@property (nonatomic, assign) BOOL buttonHovered;
+@property (nonatomic, assign) BOOL buttonPressed;
+- (NSRect)disconnectButtonRect;
 @end
 
 @implementation RustDeskControlledPillView
 - (void)dealloc {
-    if (_trackingArea) {
-        [self removeTrackingArea:_trackingArea];
-        [_trackingArea release];
-        _trackingArea = nil;
-    }
     [_labelText release];
     [super dealloc];
 }
 
 - (BOOL)isOpaque {
     return NO;
-}
-
-- (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    (void)event;
-    return YES;
 }
 
 - (NSRect)disconnectButtonRect {
@@ -1373,82 +1367,6 @@ static id g_controlledIndicatorObserver = nil;
     CGFloat btnX = fmax(0.0, bounds.size.width - btnW - 6.0);
     CGFloat btnY = (bounds.size.height - btnH) * 0.5;
     return NSMakeRect(btnX, btnY, btnW, btnH);
-}
-
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    if (_trackingArea) {
-        [self removeTrackingArea:_trackingArea];
-        [_trackingArea release];
-        _trackingArea = nil;
-    }
-    NSTrackingAreaOptions opts =
-        NSTrackingMouseEnteredAndExited |
-        NSTrackingMouseMoved |
-        NSTrackingActiveAlways |
-        NSTrackingInVisibleRect;
-    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
-                                                 options:opts
-                                                   owner:self
-                                                userInfo:nil];
-    [self addTrackingArea:_trackingArea];
-}
-
-- (void)updateHoverForEvent:(NSEvent *)event {
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    BOOL hovered = NSPointInRect(pt, [self disconnectButtonRect]);
-    if (hovered != _buttonHovered) {
-        _buttonHovered = hovered;
-        if (hovered) {
-            [[NSCursor pointingHandCursor] set];
-        } else {
-            [[NSCursor arrowCursor] set];
-        }
-        [self setNeedsDisplay:YES];
-    }
-}
-
-- (void)mouseEntered:(NSEvent *)event {
-    [self updateHoverForEvent:event];
-}
-
-- (void)mouseMoved:(NSEvent *)event {
-    [self updateHoverForEvent:event];
-}
-
-- (void)mouseExited:(NSEvent *)event {
-    (void)event;
-    if (_buttonHovered || _buttonPressed) {
-        _buttonHovered = NO;
-        _buttonPressed = NO;
-        [[NSCursor arrowCursor] set];
-        [self setNeedsDisplay:YES];
-    }
-}
-
-- (void)mouseDown:(NSEvent *)event {
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if (NSPointInRect(pt, [self disconnectButtonRect])) {
-        _buttonPressed = YES;
-        [self setNeedsDisplay:YES];
-    }
-}
-
-- (void)mouseDragged:(NSEvent *)event {
-    if (_buttonPressed) {
-        [self updateHoverForEvent:event];
-    }
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    BOOL trigger = _buttonPressed && NSPointInRect(pt, [self disconnectButtonRect]);
-    _buttonPressed = NO;
-    [self setNeedsDisplay:YES];
-    if (trigger) {
-        NSLog(@"MacSetControlledIndicator: Disconnect button clicked");
-        rust_controlled_indicator_disconnect_all();
-    }
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -1514,7 +1432,192 @@ static id g_controlledIndicatorObserver = nil;
 }
 @end
 
+static NSPoint QuartzPointToAppKitPoint(CGPoint quartzPt) {
+    CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+    return NSMakePoint(quartzPt.x, primaryHeight - quartzPt.y);
+}
+
+static BOOL AppKitPointHitsPillDisconnectButton(NSWindow *pillWin, NSPoint appKitPt) {
+    if (!pillWin) {
+        return NO;
+    }
+    NSRect frame = pillWin.frame;
+    if (!NSPointInRect(appKitPt, frame)) {
+        return NO;
+    }
+    NSView *contentView = pillWin.contentView;
+    if (![contentView isKindOfClass:[RustDeskControlledPillView class]]) {
+        return NO;
+    }
+    RustDeskControlledPillView *pillView = (RustDeskControlledPillView *)contentView;
+    NSPoint localPt = NSMakePoint(appKitPt.x - frame.origin.x, appKitPt.y - frame.origin.y);
+    return NSPointInRect(localPt, [pillView disconnectButtonRect]);
+}
+
+static CGEventRef ControlledIndicatorEventTapCallback(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    (void)refcon;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_controlledIndicatorEventTap) {
+            CGEventTapEnable(g_controlledIndicatorEventTap, true);
+        }
+        return event;
+    }
+
+    if (!g_controlledIndicatorPillWindows || g_controlledIndicatorPillWindows.count == 0) {
+        g_pressedControlledPillWin = nil;
+        return event;
+    }
+
+    // Only react to local physical HID mouse events. Remote mouse events injected by enigo use
+    // kCGEventSourceStateCombinedSessionState (and non-mouse events may also carry
+    // ENIGO_INPUT_EXTRA_VALUE). Because pillWin has ignoresMouseEvents=YES, returning `event`
+    // guarantees remote clicks pass straight through with zero dead zone or accidental disconnect.
+    int64_t userData = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+    if (userData == ENIGO_INPUT_EXTRA_VALUE) {
+        return event;
+    }
+    if (CGEventGetIntegerValueField(event, kCGEventSourceStateID) != kCGEventSourceStateHIDSystemState) {
+        return event;
+    }
+
+    NSPoint appKitPt = QuartzPointToAppKitPoint(CGEventGetLocation(event));
+
+    if (type == kCGEventMouseMoved) {
+        for (NSWindow *pillWin in g_controlledIndicatorPillWindows) {
+            if (![pillWin.contentView isKindOfClass:[RustDeskControlledPillView class]]) {
+                continue;
+            }
+            RustDeskControlledPillView *pillView = (RustDeskControlledPillView *)pillWin.contentView;
+            BOOL hovered = AppKitPointHitsPillDisconnectButton(pillWin, appKitPt);
+            if (pillView.buttonHovered != hovered) {
+                pillView.buttonHovered = hovered;
+                [pillView setNeedsDisplay:YES];
+            }
+        }
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDown) {
+        for (NSWindow *pillWin in g_controlledIndicatorPillWindows) {
+            if (AppKitPointHitsPillDisconnectButton(pillWin, appKitPt)) {
+                RustDeskControlledPillView *pillView = (RustDeskControlledPillView *)pillWin.contentView;
+                pillView.buttonHovered = YES;
+                pillView.buttonPressed = YES;
+                [pillView setNeedsDisplay:YES];
+                g_pressedControlledPillWin = pillWin;
+                return NULL;
+            }
+        }
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDragged) {
+        if (g_pressedControlledPillWin) {
+            BOOL hovered = AppKitPointHitsPillDisconnectButton(g_pressedControlledPillWin, appKitPt);
+            if ([g_pressedControlledPillWin.contentView isKindOfClass:[RustDeskControlledPillView class]]) {
+                RustDeskControlledPillView *pillView =
+                    (RustDeskControlledPillView *)g_pressedControlledPillWin.contentView;
+                if (pillView.buttonHovered != hovered) {
+                    pillView.buttonHovered = hovered;
+                    [pillView setNeedsDisplay:YES];
+                }
+            }
+            return NULL;
+        }
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseUp) {
+        if (g_pressedControlledPillWin) {
+            NSWindow *pressedWin = g_pressedControlledPillWin;
+            g_pressedControlledPillWin = nil;
+            BOOL trigger = AppKitPointHitsPillDisconnectButton(pressedWin, appKitPt);
+            if ([pressedWin.contentView isKindOfClass:[RustDeskControlledPillView class]]) {
+                RustDeskControlledPillView *pillView =
+                    (RustDeskControlledPillView *)pressedWin.contentView;
+                pillView.buttonPressed = NO;
+                pillView.buttonHovered = trigger;
+                [pillView setNeedsDisplay:YES];
+            }
+            if (trigger) {
+                NSLog(@"MacSetControlledIndicator: Local Disconnect button clicked");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    rust_controlled_indicator_disconnect_all();
+                });
+            }
+            return NULL;
+        }
+        return event;
+    }
+
+    return event;
+}
+
+static void SetupControlledIndicatorEventTapOnMainThread(void) {
+    if (g_controlledIndicatorEventTap) {
+        CGEventTapEnable(g_controlledIndicatorEventTap, true);
+        return;
+    }
+    CGEventMask mask =
+        CGEventMaskBit(kCGEventMouseMoved) |
+        CGEventMaskBit(kCGEventLeftMouseDown) |
+        CGEventMaskBit(kCGEventLeftMouseDragged) |
+        CGEventMaskBit(kCGEventLeftMouseUp);
+    g_controlledIndicatorEventTap = CGEventTapCreate(
+        kCGHIDEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault,
+        mask,
+        ControlledIndicatorEventTapCallback,
+        NULL
+    );
+    if (!g_controlledIndicatorEventTap) {
+        g_controlledIndicatorEventTap = CGEventTapCreate(
+            kCGSessionEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionDefault,
+            mask,
+            ControlledIndicatorEventTapCallback,
+            NULL
+        );
+    }
+    if (g_controlledIndicatorEventTap) {
+        g_controlledIndicatorRunLoopSource =
+            CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_controlledIndicatorEventTap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), g_controlledIndicatorRunLoopSource, kCFRunLoopCommonModes);
+        CGEventTapEnable(g_controlledIndicatorEventTap, true);
+    } else {
+        NSLog(@"MacSetControlledIndicator: Failed to create local-only CGEventTap; banner stays click-through");
+    }
+}
+
+static void TeardownControlledIndicatorEventTapOnMainThread(void) {
+    g_pressedControlledPillWin = nil;
+    if (g_controlledIndicatorEventTap) {
+        CGEventTapEnable(g_controlledIndicatorEventTap, false);
+        if (g_controlledIndicatorRunLoopSource) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), g_controlledIndicatorRunLoopSource, kCFRunLoopCommonModes);
+            CFRelease(g_controlledIndicatorRunLoopSource);
+            g_controlledIndicatorRunLoopSource = NULL;
+        }
+        CFMachPortInvalidate(g_controlledIndicatorEventTap);
+        CFRelease(g_controlledIndicatorEventTap);
+        g_controlledIndicatorEventTap = NULL;
+    }
+}
+
 static void RebuildControlledIndicatorOnMainThread() {
+    g_pressedControlledPillWin = nil;
+    if (g_controlledIndicatorPillWindows) {
+        [g_controlledIndicatorPillWindows removeAllObjects];
+    }
     if (g_controlledIndicatorWindows) {
         for (NSWindow *win in g_controlledIndicatorWindows) {
             [win orderOut:nil];
@@ -1523,11 +1626,15 @@ static void RebuildControlledIndicatorOnMainThread() {
         [g_controlledIndicatorWindows removeAllObjects];
     }
     if (!g_controlledIndicatorLabel || g_controlledIndicatorLabel.length == 0) {
+        TeardownControlledIndicatorEventTapOnMainThread();
         PostLocalOverlayChangedNotification();
         return;
     }
     if (!g_controlledIndicatorWindows) {
         g_controlledIndicatorWindows = [[NSMutableArray alloc] init];
+    }
+    if (!g_controlledIndicatorPillWindows) {
+        g_controlledIndicatorPillWindows = [[NSMutableArray alloc] init];
     }
     NSDictionary *labelAttrs = @{
         NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0]
@@ -1563,7 +1670,8 @@ static void RebuildControlledIndicatorOnMainThread() {
         [g_controlledIndicatorWindows addObject:borderWin];
         [borderWin release];
 
-        // 2. Interactive non-activating top status pill panel with clickable Disconnect button
+        // 2. Click-through top status pill panel (local physical clicks on Disconnect are handled
+        //    by ControlledIndicatorEventTapCallback so remote clicks pass through cleanly).
         CGFloat pillH = 32.0;
         CGFloat pillW = fmin(frame.size.width - 40.0, fmax(240.0, textSize.width + 108.0));
         CGFloat pillX = frame.origin.x + (frame.size.width - pillW) * 0.5;
@@ -1577,13 +1685,12 @@ static void RebuildControlledIndicatorOnMainThread() {
                                                                defer:NO];
         [pillWin setReleasedWhenClosed:NO];
         [pillWin setTitle:kRustDeskLocalOnlyOverlayTitle];
-        [pillWin setLevel:(NSStatusWindowLevel + 2)];
         [pillWin setOpaque:NO];
         [pillWin setBackgroundColor:[NSColor clearColor]];
         [pillWin setHasShadow:YES];
-        [pillWin setIgnoresMouseEvents:NO];
-        [pillWin setAcceptsMouseMovedEvents:YES];
+        [pillWin setIgnoresMouseEvents:YES];
         [pillWin setFloatingPanel:YES];
+        [pillWin setLevel:(NSStatusWindowLevel + 2)];
         [pillWin setHidesOnDeactivate:NO];
         [pillWin setSharingType:NSWindowSharingNone];
         [pillWin setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -1597,7 +1704,13 @@ static void RebuildControlledIndicatorOnMainThread() {
         [pillWin setFrame:pillFrame display:YES];
         [pillWin orderFrontRegardless];
         [g_controlledIndicatorWindows addObject:pillWin];
+        [g_controlledIndicatorPillWindows addObject:pillWin];
         [pillWin release];
+    }
+    if (g_controlledIndicatorPillWindows.count > 0) {
+        SetupControlledIndicatorEventTapOnMainThread();
+    } else {
+        TeardownControlledIndicatorEventTapOnMainThread();
     }
     PostLocalOverlayChangedNotification();
 }

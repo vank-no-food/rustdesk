@@ -113,6 +113,7 @@ fn apply_platform_indicator(_label: Option<String>) {}
 mod win_impl {
     use hbb_common::log;
     use std::{
+        cell::RefCell,
         mem::size_of,
         ptr::{null, null_mut},
         sync::{
@@ -121,9 +122,10 @@ mod win_impl {
         },
     };
     use winapi::{
+        ctypes::c_int,
         shared::{
             minwindef::{BOOL, DWORD, FALSE, HINSTANCE, LPARAM, LRESULT, TRUE, UINT, WPARAM},
-            windef::{COLORREF, HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR, HWND, POINT, RECT},
+            windef::{COLORREF, HBRUSH, HDC, HFONT, HGDIOBJ, HHOOK, HMONITOR, HWND, POINT, RECT},
         },
         um::{
             libloaderapi::GetModuleHandleW,
@@ -134,6 +136,7 @@ mod win_impl {
 
     const WDA_EXCLUDEFROMCAPTURE: DWORD = 0x0000_0011;
     const WM_UPDATE_INDICATOR: UINT = WM_APP + 21;
+    const WM_TRIGGER_DISCONNECT: UINT = WM_APP + 22;
     const TIMER_KEEP_TOPMOST: usize = 1;
     const BORDER_THICKNESS: i32 = 6;
     const BANNER_WIDTH: i32 = 480;
@@ -147,6 +150,33 @@ mod win_impl {
 
     const BORDER_CLASS: &str = "RustDeskControlledBorderClass";
     const BANNER_CLASS: &str = "RustDeskControlledBannerClass";
+
+    struct BannerTarget {
+        hwnd: HWND,
+        btn_screen_rect: RECT,
+        hovered: bool,
+        pressed: bool,
+    }
+
+    struct HookState {
+        hook: HHOOK,
+        targets: Vec<BannerTarget>,
+        pressed_hwnd: HWND,
+    }
+
+    impl HookState {
+        fn new() -> Self {
+            Self {
+                hook: null_mut(),
+                targets: Vec::new(),
+                pressed_hwnd: null_mut(),
+            }
+        }
+    }
+
+    thread_local! {
+        static HOOK_STATE: RefCell<HookState> = RefCell::new(HookState::new());
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -247,7 +277,120 @@ mod win_impl {
         rects
     }
 
+    fn teardown_mouse_hook() {
+        HOOK_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.targets.clear();
+            st.pressed_hwnd = null_mut();
+            if !st.hook.is_null() {
+                unsafe {
+                    UnhookWindowsHookEx(st.hook);
+                }
+                st.hook = null_mut();
+            }
+        });
+    }
+
+    fn ensure_mouse_hook() {
+        HOOK_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !st.hook.is_null() || st.targets.is_empty() {
+                return;
+            }
+            let hinst = unsafe { GetModuleHandleW(null()) };
+            let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(banner_mouse_hook), hinst, 0) };
+            if hook.is_null() {
+                log::warn!("Failed to install local-only controlled indicator mouse hook");
+            } else {
+                st.hook = hook;
+            }
+        });
+    }
+
+    unsafe extern "system" fn banner_mouse_hook(
+        code: c_int,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code < 0 {
+            return CallNextHookEx(null_mut(), code, wparam, lparam);
+        }
+        let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+        // Never intercept remote-injected SendInput mouse events; because the banner window has
+        // WS_EX_TRANSPARENT, letting them pass through guarantees zero dead zone for remote users.
+        if ms.dwExtraInfo == enigo::ENIGO_INPUT_EXTRA_VALUE {
+            return CallNextHookEx(null_mut(), code, wparam, lparam);
+        }
+        let msg = wparam as UINT;
+        let pt = ms.pt;
+        let mut consume = false;
+        let mut trigger_disconnect = false;
+        let mut dirty_hwnds: Vec<HWND> = Vec::new();
+        HOOK_STATE.with(|cell| {
+            let st = &mut *cell.borrow_mut();
+            if st.targets.is_empty() {
+                st.pressed_hwnd = null_mut();
+                return;
+            }
+            match msg {
+                WM_MOUSEMOVE => {
+                    for t in &mut st.targets {
+                        let hovered = point_in_rect(&pt, &t.btn_screen_rect);
+                        if t.hovered != hovered {
+                            t.hovered = hovered;
+                            dirty_hwnds.push(t.hwnd);
+                        }
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    for t in &mut st.targets {
+                        if point_in_rect(&pt, &t.btn_screen_rect) {
+                            t.hovered = true;
+                            t.pressed = true;
+                            st.pressed_hwnd = t.hwnd;
+                            dirty_hwnds.push(t.hwnd);
+                            consume = true;
+                            break;
+                        }
+                    }
+                }
+                WM_LBUTTONUP => {
+                    if !st.pressed_hwnd.is_null() {
+                        let pressed_hwnd = st.pressed_hwnd;
+                        st.pressed_hwnd = null_mut();
+                        for t in &mut st.targets {
+                            if t.hwnd == pressed_hwnd {
+                                let inside = point_in_rect(&pt, &t.btn_screen_rect);
+                                t.pressed = false;
+                                t.hovered = inside;
+                                dirty_hwnds.push(t.hwnd);
+                                if inside {
+                                    trigger_disconnect = true;
+                                }
+                                break;
+                            }
+                        }
+                        consume = true;
+                    }
+                }
+                _ => {}
+            }
+        });
+        for hwnd in dirty_hwnds {
+            InvalidateRect(hwnd, null(), FALSE);
+        }
+        if trigger_disconnect {
+            PostThreadMessageW(GetCurrentThreadId(), WM_TRIGGER_DISCONNECT, 0, 0);
+        }
+        if consume {
+            1
+        } else {
+            CallNextHookEx(null_mut(), code, wparam, lparam)
+        }
+    }
+
     fn destroy_all(windows: &mut Vec<HWND>) {
+        teardown_mouse_hook();
         for hwnd in windows.drain(..) {
             unsafe {
                 KillTimer(hwnd, TIMER_KEEP_TOPMOST);
@@ -337,13 +480,37 @@ mod win_impl {
             let bw = BANNER_WIDTH.min(w - 2 * t).max(220);
             let bx = rc.left + (w - bw) / 2;
             let by = rc.top + t;
+            // Banner stays click-through (WS_EX_TRANSPARENT) so remote clicks pass straight
+            // through; local physical clicks on the Disconnect button are handled by WH_MOUSE_LL.
             if let Some(hwnd) =
-                create_strip(hinst, banner_class, bx, by, bw, BANNER_HEIGHT, 245, false)
+                create_strip(hinst, banner_class, bx, by, bw, BANNER_HEIGHT, 245, true)
             {
+                let client_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: bw,
+                    bottom: BANNER_HEIGHT,
+                };
+                let local_btn = disconnect_button_rect(&client_rc);
+                let screen_btn = RECT {
+                    left: bx + local_btn.left,
+                    top: by + local_btn.top,
+                    right: bx + local_btn.right,
+                    bottom: by + local_btn.bottom,
+                };
+                HOOK_STATE.with(|cell| {
+                    cell.borrow_mut().targets.push(BannerTarget {
+                        hwnd,
+                        btn_screen_rect: screen_btn,
+                        hovered: false,
+                        pressed: false,
+                    });
+                });
                 InvalidateRect(hwnd, null(), TRUE);
                 windows.push(hwnd);
             }
         }
+        ensure_mouse_hook();
         if let Some(&first) = windows.first() {
             SetTimer(first, TIMER_KEEP_TOPMOST, 1000, None);
         }
@@ -435,10 +602,28 @@ mod win_impl {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                let btn_brush = CreateSolidBrush(rgb(255, 255, 255));
+                let (hovered, pressed) = HOOK_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|st| {
+                            st.targets
+                                .iter()
+                                .find(|t| t.hwnd == hwnd)
+                                .map(|t| (t.hovered, t.pressed))
+                        })
+                        .unwrap_or((false, false))
+                });
+                let btn_bg = if pressed {
+                    rgb(255, 214, 214)
+                } else if hovered {
+                    rgb(255, 255, 255)
+                } else {
+                    rgb(245, 245, 245)
+                };
+                let btn_brush = CreateSolidBrush(btn_bg);
                 FillRect(hdc, &btn_rc, btn_brush);
                 DeleteObject(btn_brush as _);
-                SetTextColor(hdc, rgb(198, 40, 40));
+                SetTextColor(hdc, if hovered { rgb(183, 28, 28) } else { rgb(198, 40, 40) });
                 let btn_label = to_wide("断开");
                 let mut btn_text_rc = btn_rc;
                 DrawTextW(
@@ -461,39 +646,7 @@ mod win_impl {
                 PostThreadMessageW(GetCurrentThreadId(), WM_UPDATE_INDICATOR, 0, 0);
                 0
             }
-            WM_NCHITTEST => {
-                let mut pt = POINT {
-                    x: (lparam as u32 & 0xFFFF) as i16 as i32,
-                    y: ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32,
-                };
-                ScreenToClient(hwnd, &mut pt);
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                if point_in_rect(&pt, &disconnect_button_rect(&rc)) {
-                    HTCLIENT
-                } else {
-                    HTTRANSPARENT
-                }
-            }
-            WM_SETCURSOR => {
-                if (lparam as u32 & 0xFFFF) as LRESULT == HTCLIENT {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    return 1;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_LBUTTONUP => {
-                let pt = POINT {
-                    x: (lparam as u32 & 0xFFFF) as i16 as i32,
-                    y: ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32,
-                };
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                if point_in_rect(&pt, &disconnect_button_rect(&rc)) {
-                    super::trigger_disconnect_all();
-                }
-                0
-            }
+            WM_NCHITTEST => HTTRANSPARENT,
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -528,6 +681,10 @@ mod win_impl {
                 if msg.message == WM_UPDATE_INDICATOR || msg.message == WM_DISPLAYCHANGE {
                     let label = TARGET_LABEL.lock().unwrap().clone();
                     rebuild_windows(hinst, &border_class, &banner_class, &mut windows, &label);
+                    continue;
+                }
+                if msg.message == WM_TRIGGER_DISCONNECT {
+                    super::trigger_disconnect_all();
                     continue;
                 }
                 if msg.message == WM_TIMER && msg.wParam == TIMER_KEEP_TOPMOST {
